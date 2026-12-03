@@ -20,7 +20,7 @@ It runs as a managed, remote endpoint on **Amazon Bedrock AgentCore Runtime**, d
 | `who_can_access`               | Every principal that can reach a resource (permission set, direct role, or role chaining)                                      |
 | `get_principal_access`         | Full access report for one user (permission set, direct role, or role chaining)                                                |
 | `get_principal_access_summary` | Compact roll-up of what a user can reach, grouped by route and grant (permission set, direct role, or role chaining)           |
-| `find_unused_access`           | Roles with unused-access findings, worst first                                                                                 |
+| `find_unused_access`           | Roles with unused-access findings, most unused actions first                                                                   |
 | `find_role_assumption_paths`   | Trace IAM role-assumption chains over CAN_ASSUME trust edges (backward: who can assume a role; forward: what a role can reach) |
 | `list_entities`                | List users / groups / permission sets / accounts / roles / assumable roles / resources                                         |
 | `graph_summary`                | Node counts per label (also a connectivity check)                                                                              |

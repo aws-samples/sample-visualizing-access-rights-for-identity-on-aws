@@ -1,0 +1,261 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  ARIA-gv AgentCore identity add-on, one deployment unit. A parent stack that adds AgentCore
+  agents, their roles, gateways and tools to an existing ARIA-gv graph: a scheduled collector
+  (AidaStateMachine) and the DynamoDB inventory tables it stores what it collects in. Modifies nothing in the ARIA-gv stacks. Deploy with
+  aida-addon/deploy.sh, which packages the nested templates and the collector code.
+
+Parameters:
+  AriaExportBucketParameter:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: aria-export-bucket
+    Description: Name of ARIA's SSM parameter holding the Neptune export bucket (resolved at deploy time).
+  SourceBucket:
+    Type: String
+    Description: S3 bucket holding the collector zip (created by deploy.sh).
+  CollectorSourceKey:
+    Type: String
+    Default: agentcore-identity-collector.zip
+  ScheduleExpression:
+    Type: String
+    Default: "rate(6 hours)"
+    Description: >-
+      How often the collector runs (same cadence as ARIA's data collection). Each run reloads the graph
+      when TriggerExport=true. "" = no schedule (run it by hand).
+  TriggerExport:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Reload the Neptune graph after each run. "false" refreshes the CSVs and tables only.
+  AriaExportStateMachineName:
+    Type: String
+    Default: AriaExportGraphStateMachine
+    Description: Name of ARIA's export state machine (only needed if your ARIA uses a different name).
+  InventoryTablePrefix:
+    Type: String
+    Default: AriaAgentCore
+    Description: >-
+      Prefix of the DynamoDB inventory tables (<prefix>Agents, <prefix>Gateways, ..., <prefix>Runs). The
+      collector stores its inventory there; the tables are always deployed.
+  RegistryIntegration:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Read AWS Agent Registry approval status for each agent (fail-soft).
+  DisplayStripPrefix:
+    Type: String
+    Default: AgentIdGraph
+    Description: Leading project prefix removed from agent display names. "" keeps names unchanged.
+  CollectorLogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365]
+  CollectorTimeoutSeconds:
+    Type: Number
+    Default: 300
+  CollectorMemoryMb:
+    Type: Number
+    Default: 256
+  DetectorPolicyObjectKey:
+    Type: String
+    Default: detector/policy.json
+    Description: State-bucket key of the detector limits that override the bundled policy on every run. "" = bundled only.
+  DetectorLogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365]
+  DetectorTimeoutSeconds:
+    Type: Number
+    Default: 120
+  DetectorMemoryMb:
+    Type: Number
+    Default: 512
+  NamePrefix:
+    Type: String
+    Default: ""
+    Description: Optional name-prefix filter. "" = every AgentCore runtime and gateway in the account.
+  TagKey:
+    Type: String
+    Default: ""
+    Description: Optional tag filter, for example "aria:track". "" = no tag filter.
+  TagValue:
+    Type: String
+    Default: ""
+    Description: Optional exact tag value (needs TagKey).
+  DeployDetector:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Also deploy the escalation detector: alerts when an agent delegation chain exceeds the limits in
+      aida-addon/agentcore-identity-detector/policy.json (e-mail, and Slack through ChatTopicArn).
+  DetectorSourceKey:
+    Type: String
+    Default: agentcore-escalation-detector.zip
+  DetectorScheduleExpression:
+    Type: String
+    Default: "rate(15 minutes)"
+    Description: Detector safety-net schedule; change events (CloudTrail) trigger it within seconds.
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Optional e-mail address for detector alerts (it must confirm the subscription).
+  ChatTopicArn:
+    Type: String
+    Default: ""
+    Description: Optional SNS topic of the shared Slack integration (deploy/slack.yaml, output TopicArn).
+  DisplayAccountSuffix:
+    Type: String
+    Default: "non-home"
+    AllowedValues: ["non-home", "aliased", "never"]
+    Description: >-
+      Suffix agents outside the collector's own account with "-<account name>" (the account's name in
+      AriaAccountsTable) in their display name (non-home), only when the account has a name (aliased), or never.
+      The collector and the detector get the same value, so the graph and policy.json use the same names.
+  BucketInventory:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Inventory S3 buckets (tags, policies) and expand wildcard s3 grants to them. This and BucketScope /
+      DatasetBuckets apply to the collector and the detector.
+  BucketScope:
+    Type: String
+    Default: "classified"
+    AllowedValues: ["classified", "all"]
+    Description: Inventory only buckets with a data-classification tag (classified) or every bucket (all).
+  DatasetBuckets:
+    Type: String
+    Default: ""
+    Description: Optional dataset=bucket pairs, comma-separated; otherwise the bucket tag "dataset" is used.
+  AccountScope:
+    Type: String
+    Default: "organization"
+    AllowedValues: ["organization", "account"]
+    Description: >-
+      organization (default): the collector reads every ACTIVE account of ARIA-gv's account table through
+      MemberRoleName (cross-account-read-role.yaml), and the detector reads them from the collector's inventory
+      tables; account: the observer account only.
+  MemberRoleName:
+    Type: String
+    Default: "AriaAgentGraphReadOnly"
+    Description: Name of the read-only role in every other account of the organization.
+  AriaAccountsTable:
+    Type: String
+    Default: "AriaIdCAccounts"
+    Description: ARIA-gv's account table; its account names label the agents of other accounts.
+  CollectorAccountConcurrency:
+    Type: String
+    Default: "20"
+    AllowedValues: ["5", "10", "20", "40"]
+    Description: >-
+      Accounts the collector reads at the same time; its inventory function reserves 5 per account plus 2 of the
+      account's Lambda concurrency.
+  StateWriterArns:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^arn:aws[a-z-]*:(iam|sts)::[0-9]{12}:[^,\s]+(,arn:aws[a-z-]*:(iam|sts)::[0-9]{12}:[^,\s]+)*$'
+    ConstraintDescription: Comma-separated principal ARNs, no spaces.
+    Description: >-
+      Detector only. Principal ARNs (a role by its role ARN with its path) that may write the detector state bucket
+      besides the detector, such as whoever uploads detector/policy.json. aida-addon/deploy.sh passes its caller.
+
+Conditions:
+  WithDetector: !Equals [!Ref DeployDetector, "true"]
+
+Resources:
+  Inventory:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: agentcore-identity-addon/inventory.yaml
+      Parameters:
+        TablePrefix: !Ref InventoryTablePrefix
+
+  Collector:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: agentcore-identity-addon/template.yaml
+      Parameters:
+        ExportBucketName: !Ref AriaExportBucketParameter
+        # ARIA's state machine has a fixed name, so its ARN is derivable (no lookup needed).
+        ExportStateMachineArn: !Sub "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:${AriaExportStateMachineName}"
+        SourceBucket: !Ref SourceBucket
+        SourceKey: !Ref CollectorSourceKey
+        ScheduleExpression: !Ref ScheduleExpression
+        TriggerExport: !Ref TriggerExport
+        RegistryIntegration: !Ref RegistryIntegration
+        DisplayStripPrefix: !Ref DisplayStripPrefix
+        LogRetentionDays: !Ref CollectorLogRetentionDays
+        FunctionTimeoutSeconds: !Ref CollectorTimeoutSeconds
+        FunctionMemoryMb: !Ref CollectorMemoryMb
+        # Referencing the Inventory output makes CloudFormation create the tables first.
+        InventoryTablePrefix: !GetAtt Inventory.Outputs.TablePrefix
+        NamePrefix: !Ref NamePrefix
+        TagKey: !Ref TagKey
+        TagValue: !Ref TagValue
+        AccountScope: !Ref AccountScope
+        MemberRoleName: !Ref MemberRoleName
+        AriaAccountsTable: !Ref AriaAccountsTable
+        AccountConcurrency: !Ref CollectorAccountConcurrency
+        DisplayAccountSuffix: !Ref DisplayAccountSuffix
+        BucketInventory: !Ref BucketInventory
+        BucketScope: !Ref BucketScope
+        DatasetBuckets: !Ref DatasetBuckets
+
+  Detector:
+    Type: AWS::CloudFormation::Stack
+    Condition: WithDetector
+    Properties:
+      TemplateURL: agentcore-identity-detector/template.yaml
+      Parameters:
+        SourceBucket: !Ref SourceBucket
+        SourceKey: !Ref DetectorSourceKey
+        ScheduleExpression: !Ref DetectorScheduleExpression
+        RegistryIntegration: !Ref RegistryIntegration
+        DisplayStripPrefix: !Ref DisplayStripPrefix
+        PolicyObjectKey: !Ref DetectorPolicyObjectKey
+        LogRetentionDays: !Ref DetectorLogRetentionDays
+        FunctionTimeoutSeconds: !Ref DetectorTimeoutSeconds
+        FunctionMemoryMb: !Ref DetectorMemoryMb
+        NamePrefix: !Ref NamePrefix
+        TagKey: !Ref TagKey
+        TagValue: !Ref TagValue
+        AccountScope: !Ref AccountScope
+        AriaAccountsTable: !Ref AriaAccountsTable
+        # The other accounts come from the collector's inventory tables.
+        InventoryTablePrefix: !GetAtt Inventory.Outputs.TablePrefix
+        DisplayAccountSuffix: !Ref DisplayAccountSuffix
+        BucketInventory: !Ref BucketInventory
+        BucketScope: !Ref BucketScope
+        DatasetBuckets: !Ref DatasetBuckets
+        AlertEmail: !Ref AlertEmail
+        ChatTopicArn: !Ref ChatTopicArn
+        StateWriterArns: !Ref StateWriterArns
+
+Outputs:
+  DetectorFunctionName:
+    Condition: WithDetector
+    Value: !GetAtt Detector.Outputs.DetectorFunctionName
+  AlertTopicArn:
+    Condition: WithDetector
+    Value: !GetAtt Detector.Outputs.AlertTopicArn
+  StateBucketName:
+    Condition: WithDetector
+    Description: >-
+      Detector state bucket (detector/state.json, detector/findings-latest.json, live detector/policy.json);
+      retained on stack deletion.
+    Value: !GetAtt Detector.Outputs.StateBucketName
+  CollectorStateMachineArn:
+    Description: AidaStateMachine (start an execution to refresh the agent identities in the graph).
+    Value: !GetAtt Collector.Outputs.StateMachineArn
+  CollectorFunctionName:
+    Description: Inventory function of AidaStateMachine.
+    Value: !GetAtt Collector.Outputs.CollectorFunctionName
+  CollectorExportFunctionName:
+    Description: Export function of AidaStateMachine (writes the Neptune CSVs).
+    Value: !GetAtt Collector.Outputs.ExportFunctionName
+  CollectorRoleArn:
+    Description: >-
+      Execution role of the inventory function, under the IAM path /aria-agentcore/. The cross-account read roles
+      (TrustedAccountId = this account) trust this account's roles under that path.
+    Value: !GetAtt Collector.Outputs.CollectorRoleArn

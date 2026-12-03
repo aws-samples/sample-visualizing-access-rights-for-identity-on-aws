@@ -1,0 +1,840 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  AgentCore escalation detector. A standalone stack that watches the delegation
+  graph of Amazon Bedrock AgentCore agents, compares it with limits the operator
+  defined (policy.json) and alerts through SNS the moment a chain exceeds them.
+  Triggered by CloudTrail IAM / AgentCore control-plane changes (seconds) with a
+  schedule as safety net. Reads the AWS APIs directly (not Neptune) and writes
+  nothing to the graph: the graph's findings come only from IAM Access Analyzer. Modifies nothing else.
+
+Parameters:
+  NamePrefix:
+    Type: String
+    Default: ""
+    Description: "Optional: only agents whose AgentCore runtime name starts with this prefix are watched (empty = all)."
+  TagKey:
+    Type: String
+    Default: ""
+    Description: Optional tag filter (for example "aria:track"); same meaning as in the add-on collector.
+  TagValue:
+    Type: String
+    Default: ""
+    Description: "Optional exact tag value (needs TagKey)."
+  RegistryIntegration:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Read AWS Agent Registry record status for each agent. Fail-soft; "false" skips the calls.
+  DisplayStripPrefix:
+    Type: String
+    Default: "AgentIdGraph"
+    Description: >-
+      Project family prefix removed from agent and gateway display names: everything matching
+      ^<prefix>[A-Za-z]*[_-] (AgentIdGraphAida_Orchestrator becomes Orchestrator). "" = keep names as they are.
+      Must match the add-on collector, because policy.json uses these names.
+  DisplayAccountSuffix:
+    Type: String
+    Default: "non-home"
+    AllowedValues: ["non-home", "aliased", "never"]
+    Description: >-
+      Whether agents outside the detector's own account get a "-<account name>" suffix on their display name
+      (the account's name in AriaAccountsTable): non-home (default; the account id when the account has no
+      name), aliased (only when the account has a name) or never. Must match the add-on collector.
+  BucketInventory:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Inventory S3 buckets (data-classification tags, bucket policies) for the data_class_reachable rule. Fail-soft.
+  BucketScope:
+    Type: String
+    Default: "classified"
+    AllowedValues: ["classified", "all"]
+    Description: classified (default) inventories only buckets that carry a data-classification tag; all inventories every bucket.
+  DatasetBuckets:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional dataset=bucket pairs, comma-separated, mapping a Cedar dataset to its bucket (for example
+      "research=research-data-111122223333"). Otherwise the bucket tag "dataset" or a "<dataset>-data" name prefix is used.
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365]
+  FunctionTimeoutSeconds:
+    Type: Number
+    Default: 120
+    MinValue: 30
+    MaxValue: 900
+  FunctionMemoryMb:
+    Type: Number
+    Default: 512
+    MinValue: 128
+    MaxValue: 3008
+  PolicyObjectKey:
+    Type: String
+    Default: "detector/policy.json"
+    Description: >-
+      Key in the state bucket of a policy that overrides the bundled policy.json on every run, so the limits
+      change without a redeploy (upload with aws s3 cp, as one of StateWriterArns). "" = always use the bundled
+      policy.
+  StateWriterArns:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^arn:aws[a-z-]*:(iam|sts)::[0-9]{12}:[^,\s]+(,arn:aws[a-z-]*:(iam|sts)::[0-9]{12}:[^,\s]+)*$'
+    ConstraintDescription: Comma-separated principal ARNs, no spaces.
+    Description: >-
+      Comma-separated principal ARNs (no spaces) that may write or delete objects in the state bucket besides the
+      detector's own role, such as whoever uploads detector/policy.json. A role is named by its role ARN with its
+      path (arn:aws:iam::<account>:role/<path>/<name>), which is what aws:PrincipalArn holds for its sessions, not by
+      an assumed-role ARN. "" = only the detector.
+  ChatTopicArn:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional. SNS topic of the shared Slack integration (stack deploy/slack.yaml, output TopicArn). Alerts are
+      also published there as Amazon Q Developer custom notifications.
+  AccountScope:
+    Type: String
+    Default: "organization"
+    AllowedValues: ["organization", "account"]
+    Description: >-
+      organization (default): watch this account, read live on every run, and every other account of the
+      organization as the add-on collector last inventoried it (its DynamoDB inventory tables, InventoryTablePrefix):
+      a change in another account is seen after the next AidaStateMachine run. account: this account only.
+      Must match the add-on collector.
+  InventoryTablePrefix:
+    Type: String
+    Default: "AriaAgentCore"
+    AllowedPattern: "^[A-Za-z0-9_.-]{1,200}$"
+    Description: >-
+      Prefix of the add-on collector's DynamoDB inventory tables in this account and region (inventory.yaml),
+      read with AccountScope organization.
+  InventoryMaxAgeHours:
+    Type: Number
+    Default: 26
+    MinValue: 1
+    Description: >-
+      AccountScope organization: a run warns (DiscoveryWarnings) when the newest item of the collector's
+      inventory is older than this, as the other accounts are then watched as they were.
+  AriaAccountsTable:
+    Type: String
+    Default: "AriaIdCAccounts"
+    AllowedPattern: "^[A-Za-z0-9_.-]{3,255}$"
+    Description: >-
+      ARIA-gv's account table in this account and region (AccountScope organization). Its account names label
+      the agents of other accounts in display names, which policy.json uses.
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Optional. Email address subscribed to the alert topic (it must confirm the subscription). "" = none.
+  ScheduleExpression:
+    Type: String
+    Default: "rate(15 minutes)"
+    Description: Safety-net schedule (EventBridge expression). "" = no schedule (change events only).
+  SourceBucket:
+    Type: String
+    Description: S3 bucket holding the detector Lambda deployment zip.
+  SourceKey:
+    Type: String
+    Default: "agentcore-escalation-detector.zip"
+    Description: S3 key of the detector Lambda deployment zip.
+
+Conditions:
+  IsOrganizationScope: !Equals [!Ref AccountScope, "organization"]
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+  HasSchedule: !Not [!Equals [!Ref ScheduleExpression, ""]]
+  HasChatTopic: !Not [!Equals [!Ref ChatTopicArn, ""]]
+  HasStateWriters: !Not [!Equals [!Ref StateWriterArns, ""]]
+
+Resources:
+  # ---- encryption -----------------------------------------------------------
+  # Customer managed key (with rotation) for the detector's log group, environment, health topic (OpsTopic) and
+  # dead-letter queue. It's deleted with the stack, like everything it protects. (The state bucket uses SSE-S3
+  # and is retained separately.)
+  DetectorKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Description: !Sub "Encrypts the log group, environment, health topic and dead-letter queue of the ${AWS::StackName} escalation detector"
+      EnableKeyRotation: true
+      PendingWindowInDays: 7   # what it protects is deleted with it
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          # The default key policy statement: this account's IAM policies decide who can administer and use the key,
+          # so it can never become unmanageable. That statement requires "kms:*" and Resource "*" (meaning this key).
+          # DetectorRole gets its access to the key in its own policy; naming it here would create a dependency cycle
+          # (key -> role -> queue -> key). Lambda encrypts the environment through a grant it creates with the
+          # deployer's permissions, so the role needs nothing for that.
+          - Sid: AccountAdministers
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action: "kms:*"
+            Resource: "*"
+          # CloudWatch Logs encrypts and decrypts the log group's events. The action list comes from the
+          # CloudWatch Logs guide, and the encryption context limits it to this log group. Its ARN is written out
+          # because a !GetAtt of the log group would be circular, since it references this key.
+          - Sid: CloudWatchLogsForTheDetectorLogGroup
+            Effect: Allow
+            Principal: { Service: !Sub "logs.${AWS::Region}.amazonaws.com" }
+            Action: ["kms:Encrypt", "kms:Decrypt", "kms:ReEncrypt*", "kms:GenerateDataKey*", "kms:Describe*"]
+            Resource: "*"
+            Condition:
+              ArnEquals:
+                "kms:EncryptionContext:aws:logs:arn": !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-detector"
+          # The health alarms publish to OpsTopic as the CloudWatch service, which needs the topic's key (this is the
+          # statement the Amazon SNS guide gives for AWS service event sources). aws:SourceAccount and aws:SourceArn
+          # limit it to this stack's alarms, whose generated names start with the stack name.
+          - Sid: CloudWatchAlarmsToOpsTopic
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: ["kms:GenerateDataKey*", "kms:Decrypt"]
+            Resource: "*"
+            Condition:
+              StringEquals:
+                "aws:SourceAccount": !Ref AWS::AccountId
+              ArnLike:
+                "aws:SourceArn": !Sub "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${AWS::StackName}-*"
+      Tags:
+        - { Key: aria, Value: agentcore-detector }
+
+  # ---- state ----------------------------------------------------------------
+  # Previous findings (detector/state.json) and the latest result (detector/findings-latest.json).
+  # Retained when the stack is deleted, because it holds versioned state. Delete it yourself when you're done.
+  StateBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W35
+            reason: Writes are limited by the bucket policy to the detector and StateWriterArns; state is versioned.
+      checkov:
+        skip:
+          - id: CKV_AWS_18
+            comment: Writes are limited by the bucket policy to the detector and StateWriterArns; state is versioned.
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration: { Status: Enabled }
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-versions
+            Status: Enabled
+            NoncurrentVersionExpiration: { NoncurrentDays: 30 }
+      Tags:
+        - { Key: aria, Value: agentcore-detector }
+
+  StateBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref StateBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt StateBucket.Arn
+              - !Sub "${StateBucket.Arn}/*"
+            Condition:
+              Bool: { "aws:SecureTransport": "false" }
+          # The detector trusts these files: a forged detector/policy.json (acknowledging everything) or
+          # detector/state.json (findings already "seen") would silence its alerts. Without this statement, any
+          # principal in the account with S3 write access could create them, including an over-broad agent role.
+          # The bucket holds nothing else, so the statement covers the whole bucket. A principal allowed
+          # s3:DeleteBucketPolicy or s3:PutBucketPolicy here (s3:* on *) can still remove this statement first, and
+          # that shows up as a CloudTrail management event. Those actions aren't denied too, because then a stack
+          # update or delete by anyone not on the list would fail on the bucket policy, and only the account root
+          # could remove it.
+          - Sid: WritesOnlyByDetectorAndStateWriters
+            Effect: Deny
+            Principal: "*"
+            Action:
+              - s3:PutObject
+              - s3:DeleteObject
+              - s3:DeleteObjectVersion
+            Resource: !Sub "${StateBucket.Arn}/*"
+            Condition:
+              ArnNotEquals:
+                "aws:PrincipalArn": !If
+                  - HasStateWriters
+                  - !Split [",", !Sub "${DetectorRole.Arn},${StateWriterArns}"]
+                  - [!GetAtt DetectorRole.Arn]
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: AgentCore escalation alerts
+      KmsMasterKeyId: alias/aws/sns
+      Tags:
+        - { Key: aria, Value: agentcore-detector }
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # ---- operations: is the detector itself healthy? ---------------------------------
+  # CloudWatch alarms can't publish to a topic encrypted with an AWS managed key, so the operational
+  # alarms have their own topic, encrypted with DetectorKey (whose policy lets this stack's alarms use it).
+  # It carries no findings, only alarm names, and goes to the same e-mail address and Slack channel.
+  OpsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: AgentCore detector health
+      KmsMasterKeyId: !GetAtt DetectorKey.Arn
+      Tags:
+        - { Key: aria, Value: agentcore-detector }
+
+  OpsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref OpsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # Runs that still failed after the async retries (otherwise a lost change event would just disappear). Reading
+  # or redriving them needs kms:Decrypt on DetectorKey (through IAM; the key policy delegates to it).
+  DetectorDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      KmsMasterKeyId: !GetAtt DetectorKey.Arn
+      MessageRetentionPeriod: 1209600
+      Tags:
+        - { Key: aria, Value: agentcore-detector }
+
+  DetectorErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The escalation detector raised an error. Findings may be missing; read its log group.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref DetectorFunction }]
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsTopic]
+
+  # With a schedule the detector runs at least every 15 minutes, so silence means it has stopped.
+  DetectorSilentAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasSchedule
+    Properties:
+      AlarmDescription: The escalation detector has not run for an hour (schedule or trigger broken, or function throttled).
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions: [{ Name: FunctionName, Value: !Ref DetectorFunction }]
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref OpsTopic]
+
+  # The handler's own metrics (every run except a dry run publishes them). A run that sees no agents, or only
+  # reads part of the inventory, still succeeds and keeps the old findings, so without these alarms a detector
+  # that can't see anything would look healthy.
+  DetectorNoAgentsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        The escalation detector found no agents to watch (NamePrefix or TagKey not matching, or the AgentCore
+        listing failed). Nothing is evaluated until it does; read its log group.
+      Namespace: AgentCoreIdentity
+      MetricName: AgentsDiscovered
+      Statistic: Minimum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsTopic]
+
+  DetectorDiscoveryWarningsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        The escalation detector could not read part of the inventory (an account, a role, a bucket, a gateway,
+        Cedar policies or the Agent Registry). The findings that depend on it are kept, but changes there are not
+        seen; the warnings are in detector/findings-latest.json and the log group.
+      Namespace: AgentCoreIdentity
+      MetricName: DiscoveryWarnings
+      Statistic: Maximum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsTopic]
+
+  # A failed Slack publish doesn't fail the run (the e-mail has gone out and the state is written), so it needs
+  # its own alarm to get noticed.
+  DetectorChatPublishAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasChatTopic
+    Properties:
+      AlarmDescription: An escalation alert could not be published to the Slack topic (ChatTopicArn); the e-mail was sent.
+      Namespace: AgentCoreIdentity
+      MetricName: ChatPublishFailed
+      Statistic: Maximum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsTopic]
+
+  DetectorChatPublish:
+    Type: AWS::IAM::RolePolicy
+    Condition: HasChatTopic
+    Properties:
+      PolicyName: publish-to-slack-topic
+      RoleName: !Ref DetectorRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: sns:Publish
+            Resource: !Ref ChatTopicArn
+          # The Slack topic is encrypted with deploy/slack.yaml's key, and SNS uses the publisher's credentials for it.
+          # That key policy names accounts and leaves the roles to their IAM policies. The key ARN isn't a parameter
+          # here, so this allows any key in the topic's account and region (both taken from ChatTopicArn), and only
+          # through SNS. This role only publishes to AlertTopic (AWS managed key aws/sns, no IAM grant needed) and
+          # this topic, so in practice it's the topic's key.
+          - Sid: ChatTopicKeyThroughSns
+            Effect: Allow
+            Action: ["kms:GenerateDataKey", "kms:Decrypt"]
+            Resource: !Sub
+              - "arn:${AWS::Partition}:kms:${TopicRegion}:${TopicAccount}:key/*"
+              - TopicRegion: !Select [3, !Split [":", !Ref ChatTopicArn]]
+                TopicAccount: !Select [4, !Split [":", !Ref ChatTopicArn]]
+            Condition:
+              StringEquals:
+                "kms:ViaService": !Sub
+                  - "sns.${TopicRegion}.amazonaws.com"
+                  - TopicRegion: !Select [3, !Split [":", !Ref ChatTopicArn]]
+
+  # ---- function -------------------------------------------------------------
+  DetectorLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-detector"
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !GetAtt DetectorKey.Arn
+
+  DetectorRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W11
+            reason: >-
+              "*" only where no resource can be named: the List actions without a resource type (statement
+              ListWithoutResourceType) and cloudwatch:PutMetricData, limited to the AgentCoreIdentity namespace.
+          - id: W76
+            reason: >-
+              One read-only discovery policy across AgentCore, IAM, S3 and the registry plus the state, alert,
+              metric, queue and log writes, each statement scoped and commented; splitting it would not narrow any
+              grant.
+    Properties:
+      # The detector doesn't assume a role in any other account (it reads the other accounts from the collector's
+      # inventory tables). The path is kept from earlier versions, because changing it would replace the role.
+      Path: /aria-agentcore/
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: agentcore-escalation-detector
+          PolicyDocument:
+            Version: "2012-10-17"
+            # No statement for sts:GetCallerIdentity, since it needs no permission.
+            Statement:
+              # These List actions have no resource type (Service Authorization Reference), so they need "*".
+              - Sid: ListWithoutResourceType
+                Effect: Allow
+                Action:
+                  - bedrock-agentcore:ListAgentRuntimes
+                  - bedrock-agentcore:ListGateways
+                  - bedrock-agentcore:ListPolicyEngines
+                  - agent-registry:ListRegistries
+                  - s3:ListAllMyBuckets
+                Resource: "*"
+              # Discover AgentCore runtimes, gateways, targets, Cedar policies and workload identities (read-only).
+              - Sid: AgentCoreRead
+                Effect: Allow
+                Action:
+                  - bedrock-agentcore:GetAgentRuntime
+                  - bedrock-agentcore:GetGateway
+                  - bedrock-agentcore:ListGatewayTargets
+                  - bedrock-agentcore:GetGatewayTarget
+                  - bedrock-agentcore:ListPolicies
+                  - bedrock-agentcore:GetPolicy
+                  - bedrock-agentcore:GetWorkloadIdentity
+                  - bedrock-agentcore:ListTagsForResource
+                # every runtime, gateway, policy engine and workload identity, since discovery reads them all
+                Resource: !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*"
+              # Read AWS Agent Registry record status for the tracked agents (read-only; a failure doesn't stop the run).
+              - Sid: AgentRegistryRead
+                Effect: Allow
+                Action: agent-registry:ListRegistryRecords
+                Resource: !Sub "arn:${AWS::Partition}:agent-registry:${AWS::Region}:${AWS::AccountId}:registry/*"
+              # Inventory S3 buckets for the data-class rule: tags and bucket policies (read-only; a failure doesn't stop
+              # the run). No object access.
+              - Sid: S3InventoryRead
+                Effect: Allow
+                Action:
+                  - s3:GetBucketTagging
+                  - s3:GetBucketPolicy
+                # Every bucket in the account is inventoried. Bucket ARNs carry no account id, so the account is
+                # checked with s3:ResourceAccount instead.
+                Resource: !Sub "arn:${AWS::Partition}:s3:::*"
+                Condition:
+                  StringEquals: { "s3:ResourceAccount": !Ref AWS::AccountId }
+              # Read the execution roles' policies (the permissions the detector classifies; read-only). Any role
+              # can be an agent's, and the same goes for the customer and AWS managed policies attached to it.
+              - Sid: IamRead
+                Effect: Allow
+                Action:
+                  - iam:GetRole
+                  - iam:ListRolePolicies
+                  - iam:GetRolePolicy
+                  - iam:ListAttachedRolePolicies
+                  - iam:GetPolicy
+                  - iam:GetPolicyVersion
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*"
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/*"
+                  - !Sub "arn:${AWS::Partition}:iam::aws:policy/*"
+              # State: read and write only the detector/ keys of the state bucket. ListBucket makes a missing
+              # state.json come back as "not found" (first run) rather than "access denied". It deliberately has no
+              # s3:prefix condition: S3 checks this permission for a GetObject on a missing key without a prefix
+              # in the request context, so a prefix condition would turn the first run's NoSuchKey into
+              # AccessDenied. The bucket is only used by the detector.
+              - Sid: StateObjects
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub "${StateBucket.Arn}/detector/*"
+              - Sid: StateList
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt StateBucket.Arn
+              - Sid: AlertPublish
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopic
+              - Sid: FailedRunsToDlq
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt DetectorDlq.Arn
+              # The queue is encrypted with DetectorKey. Lambda sends a failed asynchronous run there using this role
+              # (DetectorInvokeConfig OnFailure), and SQS encrypts with the sender's permissions.
+              - Sid: DlqKeyThroughSqs
+                Effect: Allow
+                Action:
+                  - kms:GenerateDataKey
+                  - kms:Decrypt
+                Resource: !GetAtt DetectorKey.Arn
+                Condition:
+                  StringEquals:
+                    "kms:ViaService": !Sub "sqs.${AWS::Region}.amazonaws.com"
+              # PutMetricData can't be scoped to a resource, so restrict it to our namespace.
+              - Sid: MetricsWrite
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition:
+                  StringEquals: { "cloudwatch:namespace": AgentCoreIdentity }
+              - Sid: LogsWrite
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt DetectorLogGroup.Arn
+              # The log group is encrypted with DetectorKey. Lambda writes the function's logs with this role, and
+              # CloudWatch Logs can call KMS on the caller's behalf (kms:ViaService), which then needs the caller's
+              # permission (CloudWatch Logs guide: permissions of the calling IAM principal).
+              - Sid: LogsKeyThroughCloudWatchLogs
+                Effect: Allow
+                Action:
+                  - kms:Encrypt
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                Resource: !GetAtt DetectorKey.Arn
+                Condition:
+                  StringEquals:
+                    "kms:ViaService": !Sub "logs.${AWS::Region}.amazonaws.com"
+      Tags:
+        - { Key: aria, Value: agentcore-detector }
+
+  # AccountScope organization: read ARIA-gv's account table (the account names) and the add-on collector's inventory
+  # tables (the other accounts). Read-only: the detector doesn't assume a role in any other account.
+  DetectorOrganizationAccountsPolicy:
+    Type: AWS::IAM::RolePolicy
+    Condition: IsOrganizationScope
+    Properties:
+      PolicyName: organization-accounts
+      RoleName: !Ref DetectorRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AriaAccountsTableRead
+            Effect: Allow
+            Action: dynamodb:Scan
+            Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AriaAccountsTable}"
+          - Sid: InventoryTablesRead
+            Effect: Allow
+            Action: dynamodb:Scan
+            Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${InventoryTablePrefix}*"
+          # The inventory tables are encrypted with inventory.yaml's key, and that stack doesn't pass the key to this one.
+          # So the resource is any key in this account, narrowed to the calls DynamoDB makes for the inventory tables
+          # (kms:ViaService and the table name in the encryption context), as with the collector's role.
+          - Sid: InventoryKeyThroughDynamoDb
+            Effect: Allow
+            Action: kms:Decrypt
+            Resource: !Sub "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*"
+            Condition:
+              StringEquals:
+                "kms:ViaService": !Sub "dynamodb.${AWS::Region}.amazonaws.com"
+              StringLike:
+                "kms:EncryptionContext:aws:dynamodb:tableName": !Sub "${InventoryTablePrefix}*"
+          - Sid: InventoryKeyDescribeThroughDynamoDb
+            Effect: Allow
+            Action: kms:DescribeKey
+            Resource: !Sub "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*"
+            Condition:
+              StringEquals:
+                "kms:ViaService": !Sub "dynamodb.${AWS::Region}.amazonaws.com"
+
+  DetectorFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W89
+            reason: It only calls AWS APIs (over TLS); in a VPC it would need a NAT gateway or interface endpoints.
+          - id: W58
+            reason: >-
+              DetectorRole statement LogsWrite grants logs:CreateLogStream and logs:PutLogEvents on this
+              function's log group, which the stack creates; logs:CreateLogGroup is left out on purpose.
+      checkov:
+        skip:
+          - id: CKV_AWS_117
+            comment: It only calls AWS APIs (over TLS); in a VPC it would need a NAT gateway or interface endpoints.
+          - id: CKV_AWS_116
+            comment: >-
+              Failed asynchronous runs already go to the SQS queue DetectorDlq through DetectorInvokeConfig
+              (OnFailure destination), which also records the error; a DeadLetterConfig would duplicate it.
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-detector"
+      Description: Watches AgentCore delegation chains and alerts when they exceed the operator-defined limits.
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: handler.lambda_handler
+      Timeout: !Ref FunctionTimeoutSeconds
+      MemorySize: !Ref FunctionMemoryMb
+      # One run at a time, so the read-modify-write of the state can't race. Overlapping change events
+      # are retried by the async invoke config below, and the schedule is a safety net.
+      ReservedConcurrentExecutions: 1
+      Role: !GetAtt DetectorRole.Arn
+      Code:
+        S3Bucket: !Ref SourceBucket
+        S3Key: !Ref SourceKey
+      LoggingConfig:
+        LogGroup: !Ref DetectorLogGroup
+      KmsKeyArn: !GetAtt DetectorKey.Arn
+      Environment:
+        Variables:
+          STATE_BUCKET: !Ref StateBucket
+          ALERT_TOPIC_ARN: !Ref AlertTopic
+          CHAT_TOPIC_ARN: !Ref ChatTopicArn
+          AGENTCORE_NAME_PREFIX: !Ref NamePrefix
+          AGENTCORE_TAG_KEY: !Ref TagKey
+          AGENTCORE_TAG_VALUE: !Ref TagValue
+          REGISTRY_INTEGRATION: !Ref RegistryIntegration
+          DISPLAY_STRIP_PREFIX: !Ref DisplayStripPrefix
+          DISPLAY_ACCOUNT_SUFFIX: !Ref DisplayAccountSuffix
+          BUCKET_INVENTORY: !Ref BucketInventory
+          BUCKET_SCOPE: !Ref BucketScope
+          DATASET_BUCKETS: !Ref DatasetBuckets
+          POLICY_S3_KEY: !Ref PolicyObjectKey
+          ACCOUNT_SCOPE: !Ref AccountScope
+          ARIA_ACCOUNTS_TABLE: !Ref AriaAccountsTable
+          INVENTORY_TABLE_PREFIX: !Ref InventoryTablePrefix
+          INVENTORY_MAX_AGE_HOURS: !Ref InventoryMaxAgeHours
+      Tags:
+        - { Key: aria, Value: agentcore-detector }
+
+  DetectorInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref DetectorFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 2
+      MaximumEventAgeInSeconds: 3600
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt DetectorDlq.Arn
+
+  # ---- triggers -------------------------------------------------------------
+  # 1. IAM role-policy changes. IAM is a global service and its CloudTrail events only go to the
+  #    default event bus in us-east-1, so deploy this stack in us-east-1 for this rule to fire.
+  #    Both rules also match on source. PutEvents rejects an "aws." source, so a custom event can't
+  #    invoke the detector or put its own actor into the alert.
+  IamChangeRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: IAM role policy / trust / boundary changes -> escalation detector
+      State: ENABLED
+      EventPattern:
+        source: ["aws.iam"]
+        detail-type: ["AWS API Call via CloudTrail"]
+        detail:
+          eventSource: [iam.amazonaws.com]
+          eventName:
+            - PutRolePolicy
+            - DeleteRolePolicy
+            - AttachRolePolicy
+            - DetachRolePolicy
+            - UpdateAssumeRolePolicy
+            - PutRolePermissionsBoundary
+            - DeleteRolePermissionsBoundary
+            # Editing a customer-managed policy that an agent role already uses changes its
+            # permissions without touching the role itself.
+            - CreatePolicyVersion
+            - SetDefaultPolicyVersion
+            - DeletePolicyVersion
+      Targets:
+        - Id: detector
+          Arn: !GetAtt DetectorFunction.Arn
+
+  # 2. AgentCore control-plane writes (the control-plane API's CloudTrail eventSource is
+  #    bedrock-agentcore.amazonaws.com; see README "Triggers").
+  AgentCoreChangeRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: AgentCore runtime / gateway / policy control-plane changes -> escalation detector
+      State: ENABLED
+      EventPattern:
+        source: ["aws.bedrock-agentcore"]
+        detail-type: ["AWS API Call via CloudTrail"]
+        detail:
+          eventSource: [bedrock-agentcore.amazonaws.com]
+          eventName:
+            - CreateAgentRuntime
+            - UpdateAgentRuntime
+            - DeleteAgentRuntime
+            - CreateAgentRuntimeEndpoint
+            - UpdateAgentRuntimeEndpoint
+            - DeleteAgentRuntimeEndpoint
+            - CreateGateway
+            - UpdateGateway
+            - DeleteGateway
+            - CreateGatewayTarget
+            - UpdateGatewayTarget
+            - DeleteGatewayTarget
+            - CreatePolicyEngine
+            - UpdatePolicyEngine
+            - DeletePolicyEngine
+            - CreatePolicy
+            - UpdatePolicy
+            - DeletePolicy
+            - CreateWorkloadIdentity
+            - UpdateWorkloadIdentity
+            - DeleteWorkloadIdentity
+            - PutResourcePolicy
+            - DeleteResourcePolicy
+      Targets:
+        - Id: detector
+          Arn: !GetAtt DetectorFunction.Arn
+
+  # 3. Safety net: catches anything the change events miss (IAM events from other regions, delivery gaps).
+  ScheduleRule:
+    Type: AWS::Events::Rule
+    Condition: HasSchedule
+    Properties:
+      Description: Periodic escalation scan (safety net)
+      State: ENABLED
+      ScheduleExpression: !Ref ScheduleExpression
+      Targets:
+        - Id: detector
+          Arn: !GetAtt DetectorFunction.Arn
+          Input: '{"trigger": "schedule"}'
+
+  IamChangeRulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref DetectorFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt IamChangeRule.Arn
+
+  AgentCoreChangeRulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref DetectorFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt AgentCoreChangeRule.Arn
+
+  ScheduleRulePermission:
+    Type: AWS::Lambda::Permission
+    Condition: HasSchedule
+    Properties:
+      FunctionName: !Ref DetectorFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ScheduleRule.Arn
+
+Outputs:
+  DetectorFunctionName:
+    Description: >-
+      Invoke this manually, or with a baseline payload (baseline set to true) to adopt the
+      current state without alerting.
+    Value: !Ref DetectorFunction
+  AlertTopicArn:
+    Description: SNS topic that receives the escalation alerts; subscribe more endpoints to it if needed.
+    Value: !Ref AlertTopic
+  OpsTopicArn:
+    Description: >-
+      SNS topic for detector health alarms (errors, silence, no agents found, discovery warnings, failed Slack
+      publish).
+    Value: !Ref OpsTopic
+  DeadLetterQueueUrl:
+    Description: Failed detector runs (after retries) land here; inspect or redrive them.
+    Value: !Ref DetectorDlq
+  StateBucketName:
+    Description: Holds detector/state.json and detector/findings-latest.json (retained on stack deletion).
+    Value: !Ref StateBucket
+  DetectorRoleArn:
+    Description: >-
+      Execution role of the detector, under the IAM path /aria-agentcore/. It reads this account through the AWS
+      APIs and the other accounts from the add-on collector's inventory tables, so it assumes no other role.
+    Value: !GetAtt DetectorRole.Arn

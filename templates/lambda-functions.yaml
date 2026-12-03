@@ -91,15 +91,20 @@ Parameters:
     Default: 0.5
     MinValue: 0.01
     Description: >-
-      Strict global GetFindingV2 rate limit for unused IAM-role findings. The
-      SQS worker has one reserved concurrent execution and an event-source
-      maximum concurrency of one, so this value applies account-wide.
+      Strict global GetFindingV2 rate limit for unused-access role findings
+      (UnusedIAMRole and UnusedPermission); each page of a paginated finding
+      is one call. The SQS worker has one reserved concurrent execution, so
+      this value applies account-wide.
   UnusedRoleWorkerBatchSize:
     Type: Number
-    Default: 10
+    Default: 4
     MinValue: 1
     MaxValue: 10
-    Description: Maximum SQS records delivered per unused-role worker invocation
+    Description: >-
+      Maximum SQS records delivered per unused-role worker invocation. Each
+      GetFindingV2 page waits one rate-limit slot (2 seconds at 0.5 RPS), so
+      batch size times pages per finding must fit the 120-second worker
+      timeout (about 40 calls).
   UnusedRoleQueueVisibilityTimeoutSeconds:
     Type: Number
     Default: 600
@@ -204,6 +209,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
+          - id: W58
+            reason: "CloudWatch Logs permissions come from the customer managed policy CreateTablesManagedPolicy on CreateTablesRole, scoped to this function's log group"
           - id: W89
             reason: "VPC not required for this Lambda function accessing AWS services"
       checkov:
@@ -269,8 +276,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
-          - id: W11
-            reason: "SSO and Identity Store services require * resource for ListUsers and ListInstances operations"
+          - id: W13
+            reason: "Read-only. sso:ListInstances has no resource type, so it needs *. identitystore:ListUsers stays at * because the Identity Center instance and identity store IDs are discovered at runtime with sso:ListInstances, not passed as stack parameters"
       checkov:
         skip:
           - id: CKV_AWS_107
@@ -336,6 +343,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
+          - id: W58
+            reason: "CloudWatch Logs permissions come from the customer managed policy ListUsersManagedPolicy on ListUsersRole, scoped to this function's log group"
           - id: W89
             reason: "VPC not required for this Lambda function accessing AWS services"
       checkov:
@@ -401,8 +410,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
-          - id: W11
-            reason: "SSO and Identity Store services require * resource for ListGroups and ListInstances operations"
+          - id: W13
+            reason: "Read-only. sso:ListInstances has no resource type, so it needs *. identitystore:ListGroups stays at * because the Identity Center instance and identity store IDs are discovered at runtime with sso:ListInstances, not passed as stack parameters"
       checkov:
         skip:
           - id: CKV_AWS_107
@@ -468,6 +477,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
+          - id: W58
+            reason: "CloudWatch Logs permissions come from the customer managed policy ListGroupsManagedPolicy on ListGroupsRole, scoped to this function's log group"
           - id: W89
             reason: "VPC not required for this Lambda function accessing AWS services"
       checkov:
@@ -533,8 +544,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
-          - id: W11
-            reason: "SSO and Identity Store services require * resource for ListGroups, ListGroupMemberships, and ListInstances operations"
+          - id: W13
+            reason: "Read-only. sso:ListInstances has no resource type, so it needs *. identitystore:ListGroups and ListGroupMemberships stay at * because the Identity Center instance and identity store IDs are discovered at runtime with sso:ListInstances, not passed as stack parameters"
       checkov:
         skip:
           - id: CKV_AWS_107
@@ -604,6 +615,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
+          - id: W58
+            reason: "CloudWatch Logs permissions come from the customer managed policy ListGroupMembershipManagedPolicy on ListGroupMembershipRole, scoped to this function's log group"
           - id: W89
             reason: "VPC not required for this Lambda function accessing AWS services"
       checkov:
@@ -669,8 +682,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
-          - id: W11
-            reason: "SSO service requires * resource for ListGroups, ListInstances, ListPermissionSets, and DescribePermissionSet operations"
+          - id: W13
+            reason: "Read-only. sso:ListInstances has no resource type, so it needs *. identitystore:ListGroups, sso:ListPermissionSets and sso:DescribePermissionSet stay at * because the Identity Center instance and identity store IDs are discovered at runtime with sso:ListInstances, not passed as stack parameters"
       checkov:
         skip:
           - id: CKV_AWS_107
@@ -738,6 +751,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
+          - id: W58
+            reason: "CloudWatch Logs permissions come from the customer managed policy ListPermissionSetsManagedPolicy on ListPermissionSetsRole, scoped to this function's log group"
           - id: W89
             reason: "VPC not required for this Lambda function accessing AWS services"
       checkov:
@@ -803,8 +818,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
-          - id: W11
-            reason: "SSO and Organizations services require * resource for ListInstances, ListPermissionSetsProvisionedToAccount, ListAccounts, and DescribeOrganization operations"
+          - id: W13
+            reason: "Read-only. sso:ListInstances, organizations:ListAccounts and organizations:DescribeOrganization have no resource type, so they need *. sso:ListPermissionSetsProvisionedToAccount stays at * because the Identity Center instance is discovered at runtime and the accounts come from organizations:ListAccounts"
       checkov:
         skip:
           - id: CKV_AWS_107
@@ -880,6 +895,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
+          - id: W58
+            reason: "CloudWatch Logs permissions come from the customer managed policy ListProvisionedPermissionSetsManagedPolicy on ListProvisionedPermissionSetsRole, scoped to this function's log group"
           - id: W89
             reason: "VPC not required for this Lambda function accessing AWS services"
       checkov:
@@ -945,8 +962,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
-          - id: W11
-            reason: "Organizations service requires * resource for ListAccounts operation"
+          - id: W13
+            reason: "Read-only. organizations:ListAccounts has no resource type, so it needs *"
       checkov:
         skip:
           - id: CKV_AWS_107
@@ -1001,6 +1018,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
+          - id: W58
+            reason: "CloudWatch Logs permissions come from the customer managed policy ListAccountsManagedPolicy on ListAccountsRole, scoped to this function's log group"
           - id: W89
             reason: "VPC not required for this Lambda function accessing AWS services"
       checkov:
@@ -1066,8 +1085,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
-          - id: W11
-            reason: "SSO and Organizations services require * resource for specific operations"
+          - id: W13
+            reason: "Read-only. sso:ListInstances, organizations:ListAccounts and organizations:DescribeOrganization have no resource type, so they need *. sso:ListPermissionSetsProvisionedToAccount and sso:ListAccountAssignmentsForPrincipal stay at * because the Identity Center instance is discovered at runtime"
       checkov:
         skip:
           - id: CKV_AWS_107
@@ -1145,6 +1164,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
+          - id: W58
+            reason: "CloudWatch Logs permissions come from the customer managed policy ListUserAccountAssignmentsManagedPolicy on ListUserAccountAssignmentsRole, scoped to this function's log group"
           - id: W89
             reason: "VPC not required for this Lambda function accessing AWS services"
       checkov:
@@ -1210,8 +1231,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
-          - id: W11
-            reason: "SSO and Organizations services require '*' resource for ListInstances, ListPermissionSetsProvisionedToAccount, ListAccountAssignmentsForPrincipal, ListAccounts, and DescribeOrganization operations"
+          - id: W13
+            reason: "Read-only. sso:ListInstances, organizations:ListAccounts and organizations:DescribeOrganization have no resource type, so they need *. sso:ListPermissionSetsProvisionedToAccount and sso:ListAccountAssignmentsForPrincipal stay at * because the Identity Center instance is discovered at runtime"
       checkov:
         skip:
           - id: CKV_AWS_107
@@ -1290,6 +1311,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
+          - id: W58
+            reason: "CloudWatch Logs permissions come from the customer managed policy ListGroupAccountAssignmentsManagedPolicy on ListGroupAccountAssignmentsRole, scoped to this function's log group"
           - id: W89
             reason: "VPC not required for this Lambda function accessing AWS services"
       checkov:
@@ -1355,8 +1378,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
-          - id: W11
-            reason: "organizations:ListAccounts does not support resource-level permissions and requires '*'; sts:AssumeRole is scoped to the AriaIdCInventoryAccessRole-LimitedReadOnly role"
+          - id: W13
+            reason: "Read-only. organizations:ListAccounts has no resource type, so it needs *"
       checkov:
         skip:
           - id: CKV_AWS_107
@@ -1405,7 +1428,15 @@ Resources:
     Type: AWS::IAM::Role
     DeletionPolicy: Delete
     UpdateReplacePolicy: Delete
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W28
+            reason: "Fixed name: the cross-account inventory role in each member account trusts this role ARN by name (see source/idciaminventoryrole/stack-set-creation.md)"
     Properties:
+      # Explicit, deterministic name so the cross-account inventory-role
+      # StackSet can reference this ARN before the main stack is deployed.
+      RoleName: !Sub "${StackName}-GetIAMRolesExecutionRole"
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -1428,6 +1459,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
+          - id: W58
+            reason: "CloudWatch Logs permissions come from the customer managed policy GetIAMRolesManagedPolicy on GetIAMRolesExecutionRole, scoped to this function's log group"
           - id: W89
             reason: "VPC not required for this Lambda function accessing AWS services"
       checkov:
@@ -1529,7 +1562,15 @@ Resources:
     Type: AWS::IAM::Role
     DeletionPolicy: Delete
     UpdateReplacePolicy: Delete
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W28
+            reason: "Fixed name: the cross-account inventory role in each member account trusts this role ARN by name (see source/idciaminventoryrole/stack-set-creation.md)"
     Properties:
+      # Explicit, deterministic name so the cross-account inventory-role
+      # StackSet can reference this ARN before the main stack is deployed.
+      RoleName: !Sub "${StackName}-GetTrustPoliciesExecutionRole"
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -1552,6 +1593,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
+          - id: W58
+            reason: "CloudWatch Logs permissions come from the customer managed policy GetTrustPoliciesManagedPolicy on GetTrustPoliciesExecutionRole, scoped to this function's log group"
           - id: W89
             reason: "VPC not required for this Lambda function accessing AWS services"
       checkov:
@@ -1621,8 +1664,8 @@ Resources:
             - W3037
       cfn_nag:
         rules_to_suppress:
-          - id: W11
-            reason: "account-access:ListEntitlements and account-access:ListApplications do not support resource-level permissions and require '*'"
+          - id: W13
+            reason: "Read-only. account-access:ListApplications has no resource type, so it needs *. account-access:ListEntitlements stays at * because the application ARNs are discovered at runtime with ListApplications"
       checkov:
         skip:
           - id: CKV_AWS_107
@@ -1688,6 +1731,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
+          - id: W58
+            reason: "CloudWatch Logs permissions come from the customer managed policy ListAccountAccessAssignmentsManagedPolicy on ListAccountAccessAssignmentsExecutionRole, scoped to this function's log group"
           - id: W89
             reason: "VPC not required for this Lambda function accessing AWS services"
       checkov:
@@ -1802,6 +1847,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
+          - id: W58
+            reason: "CloudWatch Logs permissions come from the customer managed policy S3ExportManagedPolicy on S3ExportRole, scoped to this function's log group"
           - id: W89
             reason: "VPC not required for this Lambda function accessing AWS services"
       checkov:
@@ -1820,8 +1867,11 @@ Resources:
         S3Bucket: !Ref S3SourceBucketName
         S3Key: !Ref S3ExportS3Key
       Runtime: python3.13
-      Timeout: 300
-      MemorySize: 256
+      # The export reads every table in full and builds each CSV in memory.
+      # AriaIdCUnusedAAFindings rows can hold up to ~100 KB of unused actions
+      # each, so it needs far more than the original 256 MB and 300 seconds.
+      Timeout: 900
+      MemorySize: 1024
       Environment:
         Variables:
           STACK_NAME: !Ref StackName
@@ -1945,6 +1995,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
+          - id: W58
+            reason: "CloudWatch Logs permissions come from the customer managed policy AccessAnalyzerPollerManagedPolicy on AccessAnalyzerPollerRole, scoped to this function's log group"
           - id: W89
             reason: "VPC not required for this Lambda function accessing AWS services"
       checkov:
@@ -2013,7 +2065,8 @@ Resources:
         - Key: auto-delete
           Value: "no"
 
-  # Durable state, queue, and functions for unused IAM-role finding processing.
+  # Durable state, queue, and functions for unused-access role finding
+  # processing (UnusedIAMRole and UnusedPermission).
   # This state table is a CloudFormation resource rather than a CreateTables
   # Lambda table because Access Analyzer scheduling can run before the main
   # identity data-collection state machine creates its dynamic tables.
@@ -2021,6 +2074,15 @@ Resources:
     Type: AWS::DynamoDB::Table
     DeletionPolicy: Delete
     UpdateReplacePolicy: Delete
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W28
+            reason: "Fixed name used by operators to inspect the dispatcher lease and checkpoints; the IAM policies reference it with GetAtt. Renaming would replace the table and re-queue every finding"
+      checkov:
+        skip:
+          - id: CKV_AWS_119
+            comment: "Holds only the dispatcher lease and per-finding enqueue checkpoints (finding ids, timestamps), no identity data; encrypted with the AWS managed aws/dynamodb key like the other ARIA tables"
     Properties:
       TableName: AriaIdCUnusedAAWorkState
       AttributeDefinitions:
@@ -2030,6 +2092,8 @@ Resources:
         - AttributeName: WorkKey
           KeyType: HASH
       BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
       SSESpecification:
         SSEEnabled: true
         SSEType: KMS
@@ -2161,10 +2225,14 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
+          - id: W58
+            reason: "CloudWatch Logs permissions come from the customer managed policy AccessAnalyzerUnusedDispatcherManagedPolicy on AccessAnalyzerUnusedDispatcherRole, scoped to this function's log group"
           - id: W89
             reason: "VPC not required for this Lambda function accessing AWS services"
       checkov:
         skip:
+          - id: CKV_AWS_116
+            comment: "DLQ not required: AriaAccessAnalyzerStateMachine invokes this function synchronously and handles its errors"
           - id: CKV_AWS_173
             comment: "Default Lambda environment variable encryption is sufficient for this function"
           - id: CKV_AWS_117
@@ -2297,10 +2365,14 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
+          - id: W58
+            reason: "CloudWatch Logs permissions come from the customer managed policy AccessAnalyzerUnusedWorkerManagedPolicy on AccessAnalyzerUnusedWorkerRole, scoped to this function's log group"
           - id: W89
             reason: "VPC not required for this Lambda function accessing AWS services"
       checkov:
         skip:
+          - id: CKV_AWS_116
+            comment: "DLQ not required: an SQS event source mapping invokes this function synchronously; failed messages move to UnusedRoleWorkDLQ through the queue redrive policy"
           - id: CKV_AWS_173
             comment: "Default Lambda environment variable encryption is sufficient for this function"
           - id: CKV_AWS_117
@@ -2432,6 +2504,8 @@ Resources:
     Metadata:
       cfn_nag:
         rules_to_suppress:
+          - id: W58
+            reason: "CloudWatch Logs permissions come from the customer managed policy UpdateFunctionCodeManagedPolicy on UpdateFunctionCodeRole, scoped to this function's log group"
           - id: W89
             reason: "VPC not required for this Lambda function accessing AWS services"
       checkov:

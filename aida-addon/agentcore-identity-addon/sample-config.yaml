@@ -1,0 +1,73 @@
+# Deployment configuration for aida-addon/agentcore-identity-addon/deploy.sh
+#
+#   cp sample-config.yaml config.yaml     # then edit config.yaml (git ignores it because it holds account ids)
+#   ./deploy.sh                           # reads ./config.yaml when it exists
+#   ./deploy.sh --config-file other.yaml  # or a file of your choice
+#
+# Every setting is optional and commented out here. A setting you leave out (or leave empty, `key:`) keeps
+# the deployed stack's value on a re-run, or gets the default shown, so a re-run never changes a setting you
+# didn't write. To clear a setting on the stack, set it to "" (or [] / {} for lists and maps).
+#
+# Command-line flags override this file: --dry-run, --invoke, --debug, --debug-log-file PATH.
+#
+# The file is read by deploy_config.py with the Python standard library (no PyYAML needed). It supports plain
+# YAML: sections, `key: value`, quoted or plain strings, true/false, numbers, lists (`[a, b]` or `- a`) and
+# comments. Unknown keys are reported as errors, so a typo is never silently ignored.
+
+deployment:
+  # dryRun: false          # true: check what's installed and print the plan, without making any AWS changes
+  # invoke: false          # true: start AidaStateMachine once after the deploy and wait for it
+  # debug: false           # true: show the AWS CLI output that is hidden by default
+  # debugLogFile: ""       # also append the debug output to this file (implies debug: true)
+
+aws:
+  # profile: ""            # AWS profile to use; empty = the current credentials (AWS_PROFILE, ...)
+  # region: ""             # region where ARIA-gv runs; empty = AWS_REGION, AWS_DEFAULT_REGION, then the profile's
+
+stacks:
+  # addon: aria-agentcore-identity-addon            # the add-on stack
+  # inventory: aria-agentcore-identity-inventory    # the DynamoDB inventory stack (setting this stops the
+  #                                                 # script from taking over a stand-alone stack with another name)
+  # sourceBucket: ""       # bucket for the code zip; default aria-agentcore-addon-src-<account-id>-<region>
+
+aria:
+  # exportBucket: ""            # ARIA's Neptune export bucket; default: SSM parameter aria-export-bucket
+  # exportStateMachineArn: ""   # default: the AriaExportGraphStateMachine of this account and region
+  # triggerExport: true         # false: write the CSVs without starting ARIA's export (no graph reload)
+
+collector:
+  # Which AgentCore runtimes and gateways to track. Empty = every runtime and gateway in the account.
+  # namePrefix: ""
+  # tagKey: ""             # e.g. aria:track: only resources carrying this tag
+  # tagValue: ""           # with tagKey: only this exact value
+  # schedule: ""           # e.g. "rate(1 day)"; "" = no schedule (run with invoke: true or by hand)
+
+  # Which accounts to read (see the README, "Organization scope").
+  # accountScope: organization         # organization: this account and every ACTIVE account of ARIA-gv's
+  #                                    #   account table, read through memberRoleName (deploy
+  #                                    #   cross-account-read-role.yaml to the organization with a StackSet)
+  #                                    # account: only the account the add-on is deployed in
+  # memberRoleName: AriaAgentGraphReadOnly   # the read-only role in every other account (organization)
+  # accountsTable: AriaIdCAccounts     # ARIA-gv's account table (organization); its account names are added
+  #                                    #   to the names of agents in other accounts ("Planner-Prod")
+  # accountConcurrency: 20             # how many accounts to read at once: 5, 10, 20 or 40 (the inventory
+  #                                    #   function reserves 5 per account, plus 2, of the account's Lambda quota)
+
+  # Display names, registry and S3 data plane.
+  # displayStripPrefix: AgentIdGraph   # project prefix removed from agent and gateway names; "" keeps them
+  # displayAccountSuffix: non-home     # non-home | aliased (only accounts with a name) | never
+  # registryIntegration: true          # read AWS Agent Registry record status
+  # bucketInventory: true              # inventory S3 buckets and expand wildcard s3 grants to them
+  # bucketScope: classified            # classified (buckets with a data-classification tag) | all
+  # datasetBuckets:                    # which bucket holds which dataset (otherwise the "dataset" tag or the bucket name)
+  #   research: research-data-111111111111
+
+  # Lambda functions of the state machine.
+  # logRetentionDays: 14               # 1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180 or 365
+  # functionTimeoutSeconds: 300        # 30 to 900
+  # functionMemoryMb: 256              # 128 to 3008
+
+inventory:
+  # tablePrefix: AriaAgentCore         # DynamoDB tables <prefix>Agents, <prefix>Gateways, ...
+  # importRetainedTables: true         # import tables no stack manages (retained by an earlier deployment)
+  #                                    # into the inventory stack; false = stop instead

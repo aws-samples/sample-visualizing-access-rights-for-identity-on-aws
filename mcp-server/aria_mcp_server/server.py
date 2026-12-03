@@ -57,7 +57,14 @@ Nodes (node id `~id` in parentheses):
     both routes is a single node carrying the union of properties.
 - CriticalResources (ResourceARN): resourcetype
 - InternalAccessFinding (FindingId): action, principal, resourcearn, findingtype, accesstype, status, ...
-- UnusedAccessFinding (FindingId): resourcearn, numberofunusedactions, numberofunusedservices, status, ...
+- UnusedAccessFinding (FindingId): resourcearn, findingtype (UnusedIAMRole | UnusedPermission),
+    numberofunusedactions, numberofunusedservices, unusedservices and unusedactions
+    (", "-separated; unusedactions is cut at 100,000 characters when
+    unusedactionstruncated = "true"), lastaccessed (latest last use in the
+    finding; empty if never used), status, ...
+- AwsAction ("awsaction:<service>:<Action>"): action ("s3:GetObject"),
+    servicenamespace. Access Analyzer lists actions only for services with
+    action-level last-accessed data.
 - ExternalAccessFinding (FindingId): action, principal, principaltype, resourcearn, resourceaccount, condition, ispublic, status, ...
 - ExternalPrincipal (Principal): principalname, principaltype - an entity OUTSIDE the
     zone of trust (another AWS account, a federated/service principal, or the
@@ -76,6 +83,7 @@ Edges (from -> to):
 - (RoleName)-[:GRANTS_ACCESS_TO]->(CriticalResources)
 - (CriticalResources)-[:BELONGS_TO]->(AccountName)
 - (RoleName)-[:HAS_UNUSED_ACCESS]->(UnusedAccessFinding)
+- (UnusedAccessFinding)-[:HAS_UNUSED_ACTION]->(AwsAction)   # only actions stored before any truncation
 - (ExternalAccessFinding)-[:LINKED_TO]->(ExternalPrincipal | CriticalResources)
 - (ExternalPrincipal)-[:HAS_EXTERNAL_ACCESS_TO]->(CriticalResources)
 - (UserName|RoleName)-[:CAN_ASSUME]->(RoleName)   # trust policy: source principal may assume target role
@@ -262,8 +270,10 @@ def get_principal_access_summary(
 @mcp.tool()
 def find_unused_access(limit: int = 50) -> dict[str, Any]:
     """List IAM roles flagged with IAM Access Analyzer unused-access findings
-    (least-privilege violations), worst first, with the users/groups that hold
-    them.
+    (least-privilege violations), most unused actions first, with the
+    finding type, the unused service names and the users/groups that hold
+    them. Wholly unused roles (UnusedIAMRole) have 0 counts. To see a role's
+    unused actions, read f.unusedactions with execute_cypher.
 
     Args:
         limit: max roles to return (default 50).

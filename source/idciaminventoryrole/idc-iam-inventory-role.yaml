@@ -8,11 +8,11 @@ Parameters:
   IAMRolesLambdaCrossAccountRole:
     Type: String
     Description: IAM role ARN of the GetIAMRoles Lambda in the hub account allowed to assume this role
-    Default: "arn:aws:iam::<01234567890>:role/<stack-name>-GetIAMRolesLambdaExecutionRole-<randomchars>"
+    Default: "arn:aws:iam::<01234567890>:role/<stack-name>-GetIAMRolesExecutionRole"
   TrustPoliciesLambdaCrossAccountRole:
     Type: String
     Description: IAM role ARN of the GetTrustPolicies Lambda in the hub account allowed to assume this role
-    Default: "arn:aws:iam::<01234567890>:role/<stack-name>-GetTrustPoliciesExecutionRole-<randomchars>"
+    Default: "arn:aws:iam::<01234567890>:role/<stack-name>-GetTrustPoliciesExecutionRole"
 
 Resources:
   AriaIdCInventoryAccessRole:

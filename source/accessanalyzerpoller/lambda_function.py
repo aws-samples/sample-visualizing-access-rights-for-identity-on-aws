@@ -160,7 +160,7 @@ def list_active_finding_ids(client, analyzer_arn):
     return active
 
 
-def fetch_finding_detail(client, analyzer_arn, finding_id):
+def fetch_finding_detail(client, analyzer_arn, finding_id, next_token=None):
     """Fetch the full finding detail for a finding id from the same analyzer.
 
     Full detail is retrieved before any table row is
@@ -169,9 +169,17 @@ def fetch_finding_detail(client, analyzer_arn, finding_id):
     every call site; a call that individually exceeds
     SLOW_FETCH_THRESHOLD_MS is logged immediately so a single slow
     GetFinding call is visible instead of only showing up as an average.
+
+    next_token requests a later page of findingDetails. The internal and
+    external families read a single page; the unused-access worker follows
+    nextToken because an UnusedPermission finding has one findingDetails
+    entry per service.
     """
+    kwargs = {'analyzerArn': analyzer_arn, 'id': finding_id}
+    if next_token:
+        kwargs['nextToken'] = next_token
     start = time.monotonic()
-    result = client.get_finding_v2(analyzerArn=analyzer_arn, id=finding_id)
+    result = client.get_finding_v2(**kwargs)
     elapsed_ms = (time.monotonic() - start) * 1000
     if elapsed_ms >= SLOW_FETCH_THRESHOLD_MS:
         print(f"SLOW_FETCH: GetFinding for {finding_id} took {elapsed_ms:.0f} ms")
@@ -194,6 +202,13 @@ def _iso(value):
     if isinstance(value, datetime):
         return value.isoformat()
     return value
+
+
+def _qualified_action(service_namespace, action):
+    """Return action as 'service:Action', adding the namespace if it is missing."""
+    if ':' in action or not service_namespace:
+        return action
+    return f"{service_namespace}:{action}"
 
 
 def to_legacy_detail(family, finding_v2):
@@ -248,6 +263,25 @@ def to_legacy_detail(family, finding_v2):
         namespaces = {e.get('serviceNamespace') for e in unused_permission_entries if e.get('serviceNamespace')}
         detail['numberOfUnusedServices'] = len(namespaces)
         detail['numberOfUnusedActions'] = sum(len(e.get('actions', [])) for e in unused_permission_entries)
+        # Access Analyzer reports unused services for every service, but
+        # unused actions only for services with action-level last-accessed
+        # data, so a service can be listed here with no actions.
+        detail['unusedServices'] = sorted(namespaces)
+        detail['unusedActions'] = sorted(
+            _qualified_action(e.get('serviceNamespace', ''), a['action'])
+            for e in unused_permission_entries
+            for a in e.get('actions', [])
+            if a.get('action')
+        )
+        # The latest last-access time in the details: the role's last use for
+        # UnusedIAMRole, the latest last use of any listed service for
+        # UnusedPermission. Empty if never used. Matches the AiDA add-on's
+        # lastaccessed property on the same UnusedAccessFinding nodes.
+        seen = [f['unusedIamRoleDetails'].get('lastAccessed') for f in finding_details
+                if 'unusedIamRoleDetails' in f]
+        seen += [e.get('lastAccessed') for e in unused_permission_entries]
+        seen = [v for v in seen if v]
+        detail['lastAccessed'] = _iso(max(seen)) if seen else ''
 
     elif family == 'external':
         d = next((f['externalAccessDetails'] for f in finding_details
@@ -278,7 +312,7 @@ def poll_analyzer_with_retry(fn, *args, max_attempts=4, **kwargs):
             last_error = e
             if attempt == max_attempts:
                 break
-            time.sleep(delay)
+            time.sleep(delay)  # nosemgrep: arbitrary-sleep  # bounded exponential backoff between retries
             delay *= 2
     raise last_error
 
@@ -551,6 +585,32 @@ def parse_internalaccess_finding(event,table_ia):
     # Add the item to the DynamoDB table
     table_ia.put_item(Item=item)
 
+# Longest UnusedActions value stored per finding. A broad role can have
+# thousands of unused actions, and a DynamoDB item is limited to 400 KB.
+# The counts stay exact when the list is cut, and UnusedActionsTruncated
+# says so.
+UNUSED_ACTIONS_MAX_CHARS = 100_000
+
+# Format version of the AriaIdCUnusedAAFindings rows parse_unusedaccess_finding
+# writes (RowVersion). Raise it when the row format changes: the unused-access
+# dispatcher then queues every finding again, and the worker rewrites rows that
+# have an older version even when the finding itself hasn't changed.
+# 2: adds LastAccessed.
+UNUSED_ROW_VERSION = 2
+
+
+def _join_capped(values, delimiter, max_chars):
+    """Join whole values with delimiter up to max_chars. Returns (text, truncated)."""
+    kept, length = [], 0
+    for value in values:
+        added = len(value) + (len(delimiter) if kept else 0)
+        if length + added > max_chars:
+            return delimiter.join(kept), True
+        kept.append(value)
+        length += added
+    return delimiter.join(kept), False
+
+
 # Unused Access Finding
 def parse_unusedaccess_finding(event,table_ua):
     # Parse the event detail
@@ -567,6 +627,10 @@ def parse_unusedaccess_finding(event,table_ua):
 
     num_unused_services = detail['numberOfUnusedServices']
     num_unused_actions = detail['numberOfUnusedActions']
+    unused_services = delimiter.join(detail.get('unusedServices', []))
+    unused_actions, unused_actions_truncated = _join_capped(
+        detail.get('unusedActions', []), delimiter, UNUSED_ACTIONS_MAX_CHARS
+    )
 
     principal = detail['resource']
     principal_name = extract_role_name(principal)
@@ -598,6 +662,11 @@ def parse_unusedaccess_finding(event,table_ua):
         'Status': status,
         'NumberOfUnusedServices': num_unused_services,
         'NumberOfUnusedActions': num_unused_actions,
+        'UnusedServices': unused_services,
+        'UnusedActions': unused_actions,
+        'UnusedActionsTruncated': 'true' if unused_actions_truncated else 'false',
+        'LastAccessed': detail.get('lastAccessed', ''),
+        'RowVersion': UNUSED_ROW_VERSION,
         'CreatedAt': created_at,
         'UpdatedAt': updated_at,
         'AnalyzedAt': analyzed_at,

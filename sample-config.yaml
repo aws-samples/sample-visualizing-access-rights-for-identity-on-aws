@@ -6,8 +6,12 @@
 # (see the "# Configuration" block near the top of deploy-nested-stacks.sh),
 # except for the operator-specific Access Analyzer settings below.
 #
-# Usage:
+# Usage (a config file is required; the script stops without one):
 #   ./deploy-nested-stacks.sh --config-file config.yaml
+#
+# The script reads this file with python3 and PyYAML, from a Python environment it sets up in
+# ~/.venvs/aria. That's controlled by --create-python-env true|false (default true), which can only
+# be given on the command line, not in this file.
 #
 # Every key in this file is optional - a key you omit simply leaves the
 # script's hardcoded default in place - EXCEPT
@@ -33,6 +37,15 @@ mcpServer:
   deploy: true
   containerImageUri: "" # required if mcpServer.deploy is true (ECR image URI)
   agentRuntimeName: aria_gv_mcp
+
+# AiDA add-on (optional). Adds Amazon Bedrock AgentCore agent identities to the graph. When deploy
+# is true, aida-addon/deploy.sh deploys it as its own stack (aria-agentcore) once the ARIA-gv stack
+# is up, in the same account and region. Needs deployNeptune: true, python3 3.10+ with pip, and zip.
+# The add-on has its own settings file (schedule, name filters, accounts, detector); start from
+# aida-addon/sample-deploy-config.yaml. See aida-addon/agentcore-identity-addon/README.md.
+aidaAddon:
+  deploy: false
+  configFile: "" # default: aida-addon/deploy-config.yaml if it exists, otherwise the add-on defaults
 
 # Data Collection Scheduling Configuration
 dataCollectionScheduling:
@@ -93,9 +106,11 @@ accessAnalyzerPoller:
   # because it would conflict with the Lambda reservation. Increase only
   # after monitoring throttling and queue age.
   unusedRoleWorkerRequestsPerSecond: 0.5
-  # SQS worker batching and recovery controls. Keep batch size <= 10. The
-  # visibility timeout must exceed the 120-second worker timeout.
-  unusedRoleWorkerBatchSize: 10
+  # SQS worker batching and recovery controls. Keep batch size <= 10. Each
+  # GetFindingV2 page waits one rate-limit slot, so batch size x pages per
+  # finding must fit the 120-second worker timeout (about 40 calls at
+  # 0.5 RPS). The visibility timeout must exceed the worker timeout.
+  unusedRoleWorkerBatchSize: 4
   unusedRoleQueueVisibilityTimeoutSeconds: 600
   unusedRoleQueueMaxReceiveCount: 5
   # Prevents overlapping schedule executions from dispatching the same role

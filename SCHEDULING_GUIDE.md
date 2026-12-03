@@ -8,6 +8,10 @@ The ARIA-gv solution now supports optional automatic scheduling for three compon
 2. **Graph Export Scheduling**: Automatically runs the `AriaExportGraphStateMachine` to refresh your Neptune Analytics graph with the latest data
 3. **Access Analyzer Scheduling**: Automatically runs the `AriaAccessAnalyzerStateMachine` to poll IAM Access Analyzer findings, on its own schedule independent of data collection
 
+If you deploy the optional [AiDA add-on](aida-addon/agentcore-identity-addon/README.md), there's a fourth schedule:
+
+4. **AiDA Add-on Scheduling (optional)**: Runs the add-on's `AidaStateMachine` to collect Amazon Bedrock AgentCore agent identities and load them into the same graph. It's set in the add-on's own settings file rather than as a `main-stack.yaml` parameter, and each run reloads the whole graph by default. See [AiDA Add-on Scheduling](#aida-add-on-scheduling-aidastatemachine-optional).
+
 This scheduling approach allows you to optimize data freshness while managing costs effectively - Access Analyzer findings can be polled far more frequently (e.g. every 15 minutes) than the full identity data collection, since polling findings is much cheaper than re-collecting everything from IAM Identity Center.
 
 ## Scheduling Parameters
@@ -108,24 +112,28 @@ of re-collecting IAM Identity Center data every time.
 - **Default**: `UTC`
 - **Description**: Timezone for cron-based schedules
 
-### Queued unused IAM-role processing
+### Queued unused-access role processing
 
 The unused-access branch has separate dispatcher and worker controls under
-`accessAnalyzerPoller` in `config.yaml`. It lists only active `UnusedIAMRole`
-findings whose resource type is `AWS::IAM::Role`, preserves the ARIA-gv
-Identity Center/AAM tracked-role restriction, and queues changed summaries.
+`accessAnalyzerPoller` in `config.yaml`. It lists active `UnusedIAMRole` and
+`UnusedPermission` findings whose resource type is `AWS::IAM::Role`, preserves
+the ARIA-gv Identity Center/AAM tracked-role restriction, and queues changed
+summaries. The worker reads every page of a finding's details, so an
+`UnusedPermission` finding for a role with many unused services can take
+several `GetFindingV2` calls.
 
 #### unusedRoleWorkerRequestsPerSecond
 - **Type**: Number
 - **Default**: `0.5`
-- **Description**: Strict global `GetFindingV2` limit for queued unused IAM-role details
+- **Description**: Strict global `GetFindingV2` limit for queued unused-access role details. Each page of a paginated finding is one call.
 - **Important**: Lambda reserved concurrency is fixed at one, so this is a strict global rate limit. No separate SQS event-source concurrency cap is configured because it conflicts with that Lambda reservation. Do not add Lambda concurrency to raise throughput; increase this rate cautiously only after monitoring throttling and queue age.
 
 #### unusedRoleWorkerBatchSize
 - **Type**: Number
-- **Default**: `10`
+- **Default**: `4`
 - **Values**: `1` through `10`
 - **Description**: SQS work messages handled in one worker invocation
+- **Important**: Each `GetFindingV2` page waits one rate-limit slot (2 seconds at 0.5 RPS), so batch size times pages per finding must fit the 120-second worker timeout, about 40 calls. If the worker times out, the whole batch returns to the queue and counts as a receive toward `unusedRoleQueueMaxReceiveCount`. Lower the batch size if worker invocations approach the timeout.
 
 #### unusedRoleQueueVisibilityTimeoutSeconds
 - **Type**: Number
@@ -141,6 +149,32 @@ Identity Center/AAM tracked-role restriction, and queues changed summaries.
 - **Type**: Number
 - **Default**: `900`
 - **Description**: Lease that prevents overlapping scheduled dispatchers from queueing the same finding version
+
+### AiDA Add-on Scheduling (AidaStateMachine, optional)
+
+This only applies if you deploy the optional [AiDA add-on](aida-addon/agentcore-identity-addon/README.md). Its settings aren't `main-stack.yaml` parameters. They go in the add-on's own settings file, `aida-addon/deploy-config.yaml` (copy it from `aida-addon/sample-deploy-config.yaml`), which `deploy-nested-stacks.sh` passes to `aida-addon/deploy.sh` when `aidaAddon.deploy` is `true`.
+
+Each `AidaStateMachine` run collects the agents in every account it covers, writes the agent CSV files into ARIA-gv's export bucket and then, by default, starts `AriaExportGraphStateMachine` to reload the graph with them.
+
+#### collector.schedule
+- **Type**: String
+- **Default**: `rate(6 hours)`
+- **Description**: Schedule expression for `AidaStateMachine` runs. `""` means no schedule, so you start runs by hand. Cron expressions run in UTC; there's no timezone setting.
+- **Examples**:
+  - `rate(1 day)` - Collect agent identities once per day
+  - `cron(0 2 * * ? *)` - Collect agent identities daily at 2:00 AM UTC
+
+#### aria.triggerExport
+- **Type**: Boolean
+- **Default**: `true`
+- **Description**: When `true`, each run ends by starting `AriaExportGraphStateMachine`, which resets the graph and imports ARIA-gv's data and the agent data again. When `false`, the run only writes the CSV files, and the agent data reaches the graph the next time ARIA-gv's own export runs.
+
+#### parameters.DetectorScheduleExpression (only with `detector.deploy: true`)
+- **Type**: String
+- **Default**: `rate(15 minutes)`
+- **Description**: Safety-net schedule for the optional escalation detector. IAM and AgentCore changes already trigger the detector within seconds through CloudTrail and EventBridge; the schedule catches anything those events miss. `""` means change events only. The detector doesn't write to the graph, so it never causes a reload.
+
+Settings in the add-on's file aren't read back from its deployed stack. If you leave one out, the next deploy sets it back to its default, so keep the values you want in the file.
 
 ## Schedule Expression Formats
 
@@ -173,7 +207,7 @@ aws cloudformation deploy \
     DataCollectionScheduleExpression="rate(6 hours)" \
     EnableScheduling=true \
     ScheduleExpression="rate(1 day)" \
-  --capabilities CAPABILITY_IAM
+  --capabilities CAPABILITY_NAMED_IAM
 ```
 
 ### Enable Only Data Collection Scheduling
@@ -185,7 +219,7 @@ aws cloudformation deploy \
     EnableDataCollectionScheduling=true \
     DataCollectionScheduleExpression="rate(4 hours)" \
     EnableScheduling=false \
-  --capabilities CAPABILITY_IAM
+  --capabilities CAPABILITY_NAMED_IAM
 ```
 
 ### Enable Daily Graph Export Scheduling
@@ -197,7 +231,7 @@ aws cloudformation deploy \
     EnableScheduling=true \
     ScheduleExpression="rate(1 day)" \
     ScheduleDescription="Daily ARIA graph refresh" \
-  --capabilities CAPABILITY_IAM
+  --capabilities CAPABILITY_NAMED_IAM
 ```
 
 ### Enable Business Hours Data Collection
@@ -210,7 +244,7 @@ aws cloudformation deploy \
     DataCollectionScheduleExpression="cron(0 9 ? * MON-FRI *)" \
     DataCollectionScheduleDescription="Business hours ARIA data collection" \
     DataCollectionScheduleTimezone="America/New_York" \
-  --capabilities CAPABILITY_IAM
+  --capabilities CAPABILITY_NAMED_IAM
 ```
 
 ### Enable Frequent Access Analyzer Polling
@@ -221,8 +255,22 @@ aws cloudformation deploy \
   --parameter-overrides \
     EnableAccessAnalyzerScheduling=true \
     AccessAnalyzerScheduleExpression="rate(15 minutes)" \
-  --capabilities CAPABILITY_IAM
+  --capabilities CAPABILITY_NAMED_IAM
 ```
+
+### Deploy ARIA-gv with the AiDA Add-on
+Set the add-on's schedule in `aida-addon/deploy-config.yaml`:
+```yaml
+collector:
+  schedule: "rate(1 day)"
+```
+Then deploy ARIA-gv and the add-on together:
+```bash
+./deploy-nested-stacks.sh -c config.yaml \
+  --scheduling-preset daily-collection-and-export \
+  --deploy-aida-addon true
+```
+To change only the add-on's schedule later, edit `aida-addon/deploy-config.yaml` and run `aida-addon/deploy.sh`, or re-run `deploy-nested-stacks.sh` as above. To turn the add-on's schedule off, set `collector.schedule: ""`.
 
 ### Disable All Scheduling
 ```bash
@@ -233,7 +281,7 @@ aws cloudformation deploy \
     EnableDataCollectionScheduling=false \
     EnableScheduling=false \
     EnableAccessAnalyzerScheduling=false \
-  --capabilities CAPABILITY_IAM
+  --capabilities CAPABILITY_NAMED_IAM
 ```
 
 ## Execution Flow
@@ -254,6 +302,38 @@ triggered by, `AriaStateMachine` or `AriaExportGraphStateMachine`. This lets
 you keep Access Analyzer findings fresh at a much tighter interval than the
 rest of the identity data collection, without paying the cost of re-running
 the full `AriaStateMachine` on every cycle.
+
+### AiDA Add-on Runs (optional)
+
+1. **Agent Collection**: `AidaStateMachine` runs on its schedule (`collector.schedule`) or when you start it. If another `AidaStateMachine` run is still going, the new one stops at its first step (`Prepare`).
+2. **Agent CSVs**: It collects the agents and writes their CSV files into ARIA-gv's export bucket. By default it reads every ACTIVE account in ARIA-gv's account table, which `AriaStateMachine` fills, so run ARIA-gv's data collection at least once before the first add-on run.
+3. **Graph Reload**: With `aria.triggerExport: true` it then starts `AriaExportGraphStateMachine`. That resets the graph and imports everything in the export bucket, so the graph is empty or incomplete for about five minutes. If an ARIA-gv export is already running, the add-on doesn't start another one; the next export imports its files.
+4. **Shared Export**: ARIA-gv's export always imports the whole bucket, so every ARIA-gv export also loads the latest agent data, whatever started it.
+
+#### Lining up the schedules
+
+There are two ways to combine the add-on with ARIA-gv's schedules:
+
+- **Let the add-on reload the graph (the default).** Keep `aria.triggerExport: true` and schedule the add-on so it doesn't overlap ARIA-gv's data collection and export, for example a couple of hours after ARIA-gv's daily collection. Each add-on run adds one graph reload.
+- **One reload per cycle.** Set `aria.triggerExport: false` and schedule the add-on to finish before ARIA-gv's export runs, either the export that follows data collection or the independent graph export schedule. ARIA-gv's export then loads the agent data along with everything else, and the graph is only reset once.
+
+An example of the second approach:
+```yaml
+# config.yaml (deploy-nested-stacks.sh)
+dataCollectionScheduling:
+  enabled: true
+  scheduleExpression: "cron(0 3 * * ? *)"   # 3:00 AM UTC; the graph export follows automatically
+aidaAddon:
+  deploy: true
+```
+```yaml
+# aida-addon/deploy-config.yaml
+aria:
+  triggerExport: false
+collector:
+  schedule: "cron(0 2 * * ? *)"   # 2:00 AM UTC, an hour before ARIA-gv's collection and export
+```
+A large organization takes longer to collect (the [AiDA add-on README](aida-addon/agentcore-identity-addon/README.md#organization-scope-which-accounts-the-collector-reads) has estimates), so leave enough of a gap.
 
 ### Benefits of This Approach
 
@@ -281,18 +361,26 @@ When scheduling is enabled, the following resources are created:
 ### Access Analyzer Scheduling
 - **AriaAccessAnalyzerSchedule**: EventBridge Scheduler for Access Analyzer polling
 - **AriaAccessAnalyzerScheduleRole**: IAM role for the Access Analyzer scheduler
-- **AccessAnalyzerUnusedDispatcherFunction**: Lists only active unused IAM-role summaries and queues changed tracked roles
+- **AccessAnalyzerUnusedDispatcherFunction**: Lists active unused-access role summaries (`UnusedIAMRole` and `UnusedPermission`) and queues changed tracked roles
 - **AccessAnalyzerUnusedWorkerFunction**: Single-concurrency strict-RPS SQS worker that retrieves full finding details
 - **UnusedRoleWorkQueue**: Durable SQS backlog for detail work
 - **UnusedRoleWorkDLQ**: Dead-letter queue for individual work messages that exhaust retries
 - **UnusedRoleWorkStateTable**: DynamoDB dispatcher lease and enqueue checkpoint state
+
+### AiDA Add-on Scheduling (optional)
+- **CollectorSchedule** (`aria-agentcore-identity-collector`): EventBridge Scheduler schedule that starts `AidaStateMachine`, created only when `collector.schedule` isn't empty
+- **CollectorScheduleRole**: IAM role for that schedule, allowed only `states:StartExecution` on `AidaStateMachine`
+- **AidaStateMachine**: The add-on's Step Functions workflow (inventory steps, then the CSV export and the ARIA-gv export)
+- **Escalation detector (with `detector.deploy: true`)**: EventBridge rules for IAM and AgentCore control-plane changes, a schedule rule, and a dead-letter queue for detector runs that still failed after retries
+
+The add-on's collector schedule has no dead-letter queue. Check for failed runs in the Step Functions console under `AidaStateMachine`.
 
 ### Monitoring & Error Handling
 - **AriaDataCollectionScheduleDLQ**: Dead Letter Queue for failed data collection executions
 - **AriaExportGraphTriggerDLQ**: Dead Letter Queue for failed event-triggered executions
 - **AriaExportGraphScheduleDLQ**: Dead Letter Queue for failed scheduled executions
 - **AriaAccessAnalyzerScheduleDLQ**: Dead Letter Queue for failed Access Analyzer schedule deliveries
-- **UnusedRoleWorkDLQ**: Dead Letter Queue for failed unused IAM-role detail messages
+- **UnusedRoleWorkDLQ**: Dead Letter Queue for failed unused-access role detail messages
 - **Multiple Log Groups**: CloudWatch logs for comprehensive monitoring
 
 ## Monitoring Scheduled Executions
@@ -322,6 +410,7 @@ aws sqs get-queue-attributes \
 - EventBridge Scheduler: $1.00 per million invocations
 - Step Functions: $0.025 per 1,000 state transitions
 - Lambda: Based on execution time and memory
+- AiDA add-on (optional): each run uses Step Functions state transitions and Lambda time that grow with the number of accounts, plus one ARIA-gv graph reload when `aria.triggerExport` is `true`
 
 ### Optimization Tips
 1. **Choose appropriate frequency**: Don't schedule more frequently than your data changes
@@ -341,6 +430,11 @@ aws sqs get-queue-attributes \
 1. Check Step Functions execution logs
 2. Verify Lambda function permissions
 3. Check DynamoDB table accessibility
+
+#### AiDA Add-on Runs
+1. A run that fails at `Prepare` saying another execution is still running: an earlier `AidaStateMachine` run hasn't finished. Only one run at a time can write the inventory, so space the schedule out further.
+2. A run that fails at `Prepare` saying it can't read the account table, or that it lists no ACTIVE account: ARIA-gv's data collection hasn't run yet in this account and region. Run `AriaStateMachine` once, or set `collector.accountScope: account` in the add-on's settings file.
+3. The graph is empty for a few minutes after each add-on run: that's the reload `aria.triggerExport: true` starts. Set it to `false` and line the schedules up as described in [Lining up the schedules](#lining-up-the-schedules).
 
 #### Timezone Issues
 1. Ensure timezone is valid (e.g., `America/New_York`)
@@ -368,6 +462,13 @@ aws stepfunctions list-executions \
 # Manually trigger Access Analyzer polling
 aws stepfunctions start-execution \
   --state-machine-arn arn:aws:states:region:account:stateMachine:AriaAccessAnalyzerStateMachine
+
+# AiDA add-on (optional): start a run, check recent runs, and read its schedule
+AIDA_SM=$(aws cloudformation describe-stacks --stack-name aria-agentcore \
+  --query "Stacks[0].Outputs[?OutputKey=='CollectorStateMachineArn'].OutputValue" --output text)
+aws stepfunctions start-execution --state-machine-arn "$AIDA_SM"
+aws stepfunctions list-executions --state-machine-arn "$AIDA_SM" --max-items 10
+aws scheduler get-schedule --name aria-agentcore-identity-collector
 ```
 
 ## Best Practices
@@ -382,6 +483,7 @@ aws stepfunctions start-execution \
 ## Security Considerations
 
 - The scheduler role has minimal permissions (only `states:StartExecution`)
+- The AiDA add-on's schedule role can only start `AidaStateMachine`. The add-on's other security considerations are in [SECURITY.md](SECURITY.md#security-considerations-for-the-optional-aida-add-on)
 - Failed executions are logged but don't expose sensitive data
 - All resources follow least-privilege access principles
 - Dead letter queue messages are retained for 14 days maximum

@@ -1,0 +1,316 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  DynamoDB inventory of the AgentCore identity add-on: where AidaStateMachine's inventory steps store
+  what they collect (one table per kind of resource) and where its export step reads it back to write
+  the graph CSVs. On-demand billing, point-in-time recovery on, encrypted with this stack's customer managed
+  KMS key (InventoryKey). Item key is the resource id (ARN); firstSeen / lastSeen / lastRunId / active /
+  removedAt give a lightweight change history. The Runs
+  table holds one item per execution and one per execution and account (per-step status), expiring after 90
+  days. Independent of ARIA's own AriaIdC* tables.
+
+Parameters:
+  TablePrefix:
+    Type: String
+    Default: AriaAgentCore
+    AllowedPattern: "^[A-Za-z0-9_.-]{1,200}$"
+    Description: Table name prefix; tables are <prefix>Agents, <prefix>Gateways, ... (see Resources).
+
+Resources:
+  # Customer managed key (with rotation) for every inventory table. It's kept when the stack is deleted, like the
+  # tables it protects, because without it the retained tables and their backups couldn't be read.
+  # RetainExceptOnCreate still removes the key if the stack's first create failed and rolled back.
+  InventoryKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: !Sub "Encrypts the ${TablePrefix}* DynamoDB inventory tables of the AgentCore identity add-on"
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          # The default key policy statement: this account's IAM policies decide who can administer and use the key,
+          # so it can never become unmanageable. That statement requires "kms:*" and Resource "*" (meaning this key).
+          # There's no other statement. DynamoDB uses the key through grants it creates for each table on behalf of
+          # the principal that creates or updates the table (the deployer). The add-on roles that read and write the
+          # tables (template.yaml) get access to the key, through DynamoDB only, in their own IAM policies. Those
+          # roles are in another stack, so this policy can't name them.
+          - Sid: AccountAdministers
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action: "kms:*"
+            Resource: "*"
+      Tags: [{ Key: aria, Value: agentcore-addon }]
+
+  # AgentCore agent runtimes
+  AgentsTable:
+    Type: AWS::DynamoDB::Table
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W28
+            reason: Fixed name by design (<TablePrefix><kind>); the collector and deploy.sh find the table by it.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${TablePrefix}Agents"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true, SSEType: KMS, KMSMasterKeyId: !GetAtt InventoryKey.Arn }
+      Tags: [{ Key: aria, Value: agentcore-addon }]
+
+  # AgentCore gateways, each with its gateway policy (policy engine and mode)
+  GatewaysTable:
+    Type: AWS::DynamoDB::Table
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W28
+            reason: Fixed name by design (<TablePrefix><kind>); the collector and deploy.sh find the table by it.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${TablePrefix}Gateways"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true, SSEType: KMS, KMSMasterKeyId: !GetAtt InventoryKey.Arn }
+      Tags: [{ Key: aria, Value: agentcore-addon }]
+
+  # gateway targets, each with its outbound auth
+  GatewayTargetsTable:
+    Type: AWS::DynamoDB::Table
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W28
+            reason: Fixed name by design (<TablePrefix><kind>); the collector and deploy.sh find the table by it.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${TablePrefix}GatewayTargets"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true, SSEType: KMS, KMSMasterKeyId: !GetAtt InventoryKey.Arn }
+      Tags: [{ Key: aria, Value: agentcore-addon }]
+
+  # IAM roles: agent execution roles and Lambda roles, with trust policy and policies
+  RolesTable:
+    Type: AWS::DynamoDB::Table
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W28
+            reason: Fixed name by design (<TablePrefix><kind>); the collector and deploy.sh find the table by it.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${TablePrefix}Roles"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true, SSEType: KMS, KMSMasterKeyId: !GetAtt InventoryKey.Arn }
+      Tags: [{ Key: aria, Value: agentcore-addon }]
+
+  # agent (workload) identities of runtimes and gateways
+  IdentitiesTable:
+    Type: AWS::DynamoDB::Table
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W28
+            reason: Fixed name by design (<TablePrefix><kind>); the collector and deploy.sh find the table by it.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${TablePrefix}Identities"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true, SSEType: KMS, KMSMasterKeyId: !GetAtt InventoryKey.Arn }
+      Tags: [{ Key: aria, Value: agentcore-addon }]
+
+  # outbound auth: OAuth2 / API key credential providers
+  CredentialProvidersTable:
+    Type: AWS::DynamoDB::Table
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W28
+            reason: Fixed name by design (<TablePrefix><kind>); the collector and deploy.sh find the table by it.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${TablePrefix}CredentialProviders"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true, SSEType: KMS, KMSMasterKeyId: !GetAtt InventoryKey.Arn }
+      Tags: [{ Key: aria, Value: agentcore-addon }]
+
+  # policy engines that enforce the gateways
+  PolicyEnginesTable:
+    Type: AWS::DynamoDB::Table
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W28
+            reason: Fixed name by design (<TablePrefix><kind>); the collector and deploy.sh find the table by it.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${TablePrefix}PolicyEngines"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true, SSEType: KMS, KMSMasterKeyId: !GetAtt InventoryKey.Arn }
+      Tags: [{ Key: aria, Value: agentcore-addon }]
+
+  # Cedar policies of the policy engines
+  CedarPoliciesTable:
+    Type: AWS::DynamoDB::Table
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W28
+            reason: Fixed name by design (<TablePrefix><kind>); the collector and deploy.sh find the table by it.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${TablePrefix}CedarPolicies"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true, SSEType: KMS, KMSMasterKeyId: !GetAtt InventoryKey.Arn }
+      Tags: [{ Key: aria, Value: agentcore-addon }]
+
+  # external services (SaaS behind credential providers, Slack topic)
+  ExternalServicesTable:
+    Type: AWS::DynamoDB::Table
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W28
+            reason: Fixed name by design (<TablePrefix><kind>); the collector and deploy.sh find the table by it.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${TablePrefix}ExternalServices"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true, SSEType: KMS, KMSMasterKeyId: !GetAtt InventoryKey.Arn }
+      Tags: [{ Key: aria, Value: agentcore-addon }]
+
+  # AWS Agent Registry records of the tracked agents and gateways
+  RegistryRecordsTable:
+    Type: AWS::DynamoDB::Table
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W28
+            reason: Fixed name by design (<TablePrefix><kind>); the collector and deploy.sh find the table by it.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${TablePrefix}RegistryRecords"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true, SSEType: KMS, KMSMasterKeyId: !GetAtt InventoryKey.Arn }
+      Tags: [{ Key: aria, Value: agentcore-addon }]
+
+  # S3 data plane: classified buckets with tags and bucket policy
+  BucketsTable:
+    Type: AWS::DynamoDB::Table
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W28
+            reason: Fixed name by design (<TablePrefix><kind>); the collector and deploy.sh find the table by it.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${TablePrefix}Buckets"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true, SSEType: KMS, KMSMasterKeyId: !GetAtt InventoryKey.Arn }
+      Tags: [{ Key: aria, Value: agentcore-addon }]
+
+  # Lambda functions behind gateway targets
+  LambdasTable:
+    Type: AWS::DynamoDB::Table
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W28
+            reason: Fixed name by design (<TablePrefix><kind>); the collector and deploy.sh find the table by it.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${TablePrefix}Lambdas"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true, SSEType: KMS, KMSMasterKeyId: !GetAtt InventoryKey.Arn }
+      Tags: [{ Key: aria, Value: agentcore-addon }]
+
+  # IAM Access Analyzer unused-access findings of the roles
+  UnusedFindingsTable:
+    Type: AWS::DynamoDB::Table
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W28
+            reason: Fixed name by design (<TablePrefix><kind>); the collector and deploy.sh find the table by it.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${TablePrefix}UnusedFindings"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true, SSEType: KMS, KMSMasterKeyId: !GetAtt InventoryKey.Arn }
+      Tags: [{ Key: aria, Value: agentcore-addon }]
+
+  # One item per AidaStateMachine execution (accounts, status of the run-wide steps, summary) and one per
+  # execution and account (id <run id>#<account>, with the status of that account's steps, errors and counts).
+  # It only holds run bookkeeping, so it's deleted with the stack and its items expire (expiresAt).
+  RunsTable:
+    Type: AWS::DynamoDB::Table
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W28
+            reason: Fixed name by design (<TablePrefix><kind>); the collector and deploy.sh find the table by it.
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TableName: !Sub "${TablePrefix}Runs"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }]
+      TimeToLiveSpecification: { AttributeName: expiresAt, Enabled: true }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true, SSEType: KMS, KMSMasterKeyId: !GetAtt InventoryKey.Arn }
+      Tags: [{ Key: aria, Value: agentcore-addon }]
+
+Outputs:
+  TablePrefix:
+    Value: !Ref TablePrefix

@@ -7,17 +7,17 @@ administrator account.
 
 The template creates three least-privilege roles:
 
-| Role                               | Used by                    | Access Analyzer permission                                          |
-| ---------------------------------- | -------------------------- | ------------------------------------------------------------------- |
-| `AriaAccessAnalyzerPollerRole`     | Internal/external poller   | `ListFindings`, `GetFinding` on the internal and external analyzers |
-| `AriaAccessAnalyzerDispatcherRole` | Unused IAM-role dispatcher | `ListFindings` on the unused-access analyzer only                   |
-| `AriaAccessAnalyzerWorkerRole`     | Unused IAM-role SQS worker | `GetFinding` on the unused-access analyzer only                     |
+| Role                               | Used by                  | Access Analyzer permission                                          |
+| ---------------------------------- | ------------------------ | ------------------------------------------------------------------- |
+| `AriaAccessAnalyzerPollerRole`     | Internal/external poller | `ListFindings`, `GetFinding` on the internal and external analyzers |
+| `AriaAccessAnalyzerDispatcherRole` | Unused-access dispatcher | `ListFindings` on the unused-access analyzer only                   |
+| `AriaAccessAnalyzerWorkerRole`     | Unused-access SQS worker | `GetFinding` on the unused-access analyzer only                     |
 
-The dispatcher lists only active `UnusedIAMRole` findings with an
-`AWS::IAM::Role` resource and queues changed tracked-role summaries. The worker
-retrieves details at the configured strict global RPS. Separating the
-cross-account roles prevents either component from receiving the other
-component's Access Analyzer permission.
+The dispatcher lists active `UnusedIAMRole` and `UnusedPermission` findings
+with an `AWS::IAM::Role` resource and queues changed tracked-role summaries.
+The worker retrieves details, every page of them, at the configured strict
+global RPS. Separating the cross-account roles prevents either component from
+receiving the other component's Access Analyzer permission.
 
 > This guide applies only when the IAM Access Analyzer delegated administrator
 > is a different account from the ARIA-gv deployment account. In a same-account

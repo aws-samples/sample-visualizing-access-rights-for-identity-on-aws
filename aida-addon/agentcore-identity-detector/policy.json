@@ -1,0 +1,54 @@
+{
+    "version": 1,
+    "defaults": {
+        "maxChainDepth": 4,
+        "forbidReachClasses": [
+            "admin",
+            "broad"
+        ],
+        "forbidReachClassifications": [
+            "confidential"
+        ],
+        "approvedMcpServers": [],
+        "allowCrossAccountDelegation": false,
+        "requireRegistryApproval": false
+    },
+    "agents": {
+        "Orchestrator": {
+            "mayReach": [
+                "Research",
+                "Finance",
+                "CustomerData"
+            ],
+            "mayReachResources": [
+                "agentidgraph-customer-*",
+                "agentidgraph-finance-*"
+            ]
+        },
+        "CustomerData": {
+            "mayReachResources": [
+                "agentidgraph-customer-*"
+            ]
+        },
+        "Finance": {
+            "mayReachResources": [
+                "agentidgraph-finance-*"
+            ]
+        },
+        "DataSteward": {
+            "mayReachResources": [
+                "agentidgraph-*"
+            ]
+        }
+    },
+    "allowCrossAccountTo": [
+        "Finance"
+    ],
+    "acknowledged": [
+        {
+            "rule": "own_role_overbroad",
+            "agent": "DataSteward",
+            "reason": "intentional demo agent (standing over-privilege shown in the graph)"
+        }
+    ]
+}

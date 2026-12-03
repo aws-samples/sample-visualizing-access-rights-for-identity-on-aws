@@ -1,0 +1,95 @@
+# Configuration File for deploy-nested-stacks.sh
+#
+# Usage:
+#   ./deploy-nested-stacks.sh --config-file config.yaml
+#
+
+# Configuration
+stackName: aria-gv-setup
+templatesBucket: "" # optional; auto-generated and stored in SSM if omitted
+region: us-east-1
+deployNeptune: true
+deployNeptuneNotebook: true # requires deployNeptune: true - the notebook connects to the Neptune graph
+publicIp: 0.0.0.0/0
+
+# MCP Server (AgentCore) Configuration
+mcpServer:
+  deploy: true
+  containerImageUri: "672761216714.dkr.ecr.us-east-1.amazonaws.com/aria-gv-mcp:latest" # required if mcpServer.deploy is true (ECR image URI)
+  agentRuntimeName: aria_gv_mcp
+
+# Data Collection Scheduling Configuration
+dataCollectionScheduling:
+  enabled: true
+  scheduleExpression: "rate(6 hours)"
+  scheduleDescription: "Automated ARIA identity data collection every 6 hours"
+  scheduleTimezone: UTC
+
+# Graph Export Scheduling Configuration
+graphExportScheduling:
+  enabled: true
+  scheduleExpression: "rate(1 day)"
+  scheduleDescription: "Daily execution of ARIA graph export and import"
+  scheduleTimezone: UTC
+
+# Access Analyzer Scheduling Configuration
+#
+# AriaAccessAnalyzerStateMachine polls Access Analyzer findings on its own
+# schedule, independent of dataCollectionScheduling above, so findings can
+# be refreshed much more frequently than the rest of the identity data.
+accessAnalyzerScheduling:
+  enabled: true
+  scheduleExpression: "rate(15 minutes)"
+  scheduleDescription: "Automated ARIA Access Analyzer findings polling every 15 minutes"
+  scheduleTimezone: UTC
+
+# Access Analyzer Poller Configuration
+#
+# The three analyzer ARNs below must reference pre-created, organization-
+# scoped IAM Access Analyzer analyzers (types ORGANIZATION_INTERNAL_ACCESS,
+# ORGANIZATION, and ORGANIZATION_UNUSED_ACCESS respectively) in the
+# delegated administrator account. This solution does not create these
+# analyzers - they must already exist before you deploy.
+#
+# The values below are placeholder examples (account ID 111111111111) and
+# must be replaced with your own analyzer ARNs and account ID.
+#
+# Setting delegatedAdminAccountId to the same account ARIA-gv is deployed into
+# avoids the need for the separate cross-account AriaAccessAnalyzerPollerRole
+# setup (see source/accessanalyzerpoller/delegated-admin-role-setup.md) - the
+# poller will call Access Analyzer directly using its own execution role.
+accessAnalyzerPoller:
+  internalAccessAnalyzerArn: "arn:aws:access-analyzer:us-east-1:672761216714:analyzer/InternalAccess-ConsoleAnalyzer-d09243a1-5c86-4ff9-9fa7-b72f10c17a63"
+  externalAccessAnalyzerArn: "arn:aws:access-analyzer:us-east-1:672761216714:analyzer/ExternalAccess-ConsoleAnalyzer-0e157c0e-0b17-4ffb-aeae-9a89c77bfe64"
+  unusedAccessAnalyzerArn: "arn:aws:access-analyzer:us-east-1:672761216714:analyzer/UnusedAccess-ConsoleAnalyzer-b1db4cf5-963e-4744-961b-6b191d532de3"
+  delegatedAdminAccountId: "672761216714"
+  accessAnalyzerPollerRoleName: AriaAccessAnalyzerPollerRole
+  accessAnalyzerDispatcherRoleName: AriaAccessAnalyzerDispatcherRole
+  accessAnalyzerWorkerRoleName: AriaAccessAnalyzerWorkerRole
+  maxPollAttempts: 20
+  # Fixed rate limit for the legacy internal/external poller. The queued
+  # unused-role worker below has its own rate setting.
+  requestsPerSecond: 0.5
+  # The unused-role worker has Lambda reserved concurrency of one, making this
+  # a strict global GetFindingV2 limit. No SQS event-source concurrency cap is
+  # configured because it would conflict with the Lambda reservation.
+  unusedRoleWorkerRequestsPerSecond: 0.5
+  unusedRoleWorkerBatchSize: 10
+  unusedRoleQueueVisibilityTimeoutSeconds: 600
+  unusedRoleQueueMaxReceiveCount: 5
+  unusedRoleDispatcherLeaseSeconds: 900
+
+roleFiltering:
+  # Include or exclude IdC Permission Sets.
+  includePermissionSets: true
+  # Include or exclude every Account Access Manager role.
+  includeAamRoles: true
+  # Patterns add other IAM roles to the selected scope, such as "App-*-Read".
+  includeRoleNamePatterns:
+    - "waddeam-*"
+    - "GatedGarden*"
+  # Denylist that wins over every include selector above: a role whose name
+  # matches one of these patterns is dropped even if it is a permission-set or
+  # AAM role, or matches an include pattern.
+  excludeRoleNamePatterns:
+    - "waddeam-temp-*"

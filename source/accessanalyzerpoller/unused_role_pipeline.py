@@ -1,9 +1,10 @@
-"""Queued processing for active unused IAM-role Access Analyzer findings.
+"""Queued processing for active unused-access Access Analyzer findings on IAM roles.
 
-The dispatcher lists only tracked, active ``UnusedIAMRole`` findings and
-publishes changed summaries to SQS. A single-concurrency SQS worker then
-retrieves full details at a fixed RPS, preserving a strict account-wide rate
-limit without a distributed token bucket.
+The dispatcher lists tracked, active ``UnusedIAMRole`` and ``UnusedPermission``
+findings and publishes changed summaries to SQS. A single-concurrency SQS
+worker then retrieves full details at a fixed RPS, preserving a strict
+account-wide rate limit without a distributed token bucket. Every page of a
+paginated GetFindingV2 response uses one rate-limit slot.
 """
 
 import json
@@ -16,6 +17,7 @@ from botocore.exceptions import ClientError
 
 from lambda_function import (
     BOTO_CONFIG,
+    UNUSED_ROW_VERSION,
     _is_throttling_error,
     _iso,
     _scan_all,
@@ -41,6 +43,15 @@ if DISPATCH_LEASE_SECONDS <= 0:
     raise ValueError("UNUSED_ROLE_DISPATCH_LEASE_SECONDS must be greater than zero")
 
 sqs = boto3.client("sqs", config=BOTO_CONFIG)
+
+# Unused-access finding types that apply to IAM roles. UnusedIAMRole means the
+# whole role is unused; UnusedPermission lists the unused services and actions.
+UNUSED_FINDING_TYPES = ("UnusedIAMRole", "UnusedPermission")
+
+# BatchGetItem retries for unprocessed checkpoint keys: 0.2, 0.4, 0.8, 1.6 and 3.2 s,
+# about 6 s in total per page of findings at most.
+_UNPROCESSED_RETRY_ATTEMPTS = 5
+_UNPROCESSED_RETRY_BASE_SECONDS = 0.2
 
 _WORK_LEASE_KEY = "LEASE#unused-role-dispatcher"
 _FINDING_KEY_PREFIX = "FINDING#"
@@ -112,8 +123,17 @@ def _release_dispatch_lease(state_table, owner_id):
     )
 
 
+def _checkpoint_of(item):
+    """Return (LastEnqueuedUpdatedAt, RowVersion) from a state-table checkpoint item."""
+    row_version = item.get("RowVersion")
+    return item.get("LastEnqueuedUpdatedAt"), int(row_version) if row_version is not None else None
+
+
 def _checkpoint_versions(state_table_name, finding_ids):
-    """Return the last enqueued version for up to one paginator page of IDs."""
+    """Return {work key: (last enqueued updatedAt, row version)} for up to one paginator page of IDs.
+
+    Checkpoints written before RowVersion existed have a row version of None.
+    """
     versions = {}
     pending_keys = [
         {"WorkKey": _finding_work_key(finding_id)} for finding_id in finding_ids
@@ -124,40 +144,58 @@ def _checkpoint_versions(state_table_name, finding_ids):
         request_items = {
             state_table_name: {
                 "Keys": pending_keys[:100],
-                "ProjectionExpression": "WorkKey, LastEnqueuedUpdatedAt",
+                "ProjectionExpression": "WorkKey, LastEnqueuedUpdatedAt, RowVersion",
             }
         }
         pending_keys = pending_keys[100:]
         response = client.batch_get_item(RequestItems=request_items)
         for item in response.get("Responses", {}).get(state_table_name, []):
-            versions[item["WorkKey"]] = item.get("LastEnqueuedUpdatedAt")
+            versions[item["WorkKey"]] = _checkpoint_of(item)
 
-        unprocessed = response.get("UnprocessedKeys", {}).get(state_table_name, {})
-        retry_keys = unprocessed.get("Keys", [])
-        while retry_keys:
-            time.sleep(0.2)
+        # DynamoDB returns keys it couldn't read (throttling) in UnprocessedKeys, with the
+        # original projection. Retry them with exponential backoff, a bounded number of
+        # times, so sustained throttling can't keep the dispatcher looping until its
+        # Lambda times out with the lease still held.
+        unprocessed = response.get("UnprocessedKeys", {}).get(state_table_name)
+        attempt = 0
+        while unprocessed and unprocessed.get("Keys"):
+            if attempt == _UNPROCESSED_RETRY_ATTEMPTS:
+                # A finding whose checkpoint wasn't read is queued again, which is safe:
+                # the worker skips findings whose stored row is already current.
+                print(
+                    "unused_role_dispatcher: "
+                    f"{len(unprocessed['Keys'])} checkpoint(s) still unread after "
+                    f"{attempt} retries; their findings are queued again"
+                )
+                break
+            delay = _UNPROCESSED_RETRY_BASE_SECONDS * 2 ** attempt
+            time.sleep(delay)  # nosemgrep: arbitrary-sleep  # bounded backoff for unprocessed BatchGetItem keys
+            attempt += 1
             retry_response = client.batch_get_item(
-                RequestItems={state_table_name: {"Keys": retry_keys}}
+                RequestItems={state_table_name: unprocessed}
             )
             for item in retry_response.get("Responses", {}).get(state_table_name, []):
-                versions[item["WorkKey"]] = item.get("LastEnqueuedUpdatedAt")
-            retry_keys = retry_response.get("UnprocessedKeys", {}).get(
-                state_table_name, {}
-            ).get("Keys", [])
+                versions[item["WorkKey"]] = _checkpoint_of(item)
+            unprocessed = retry_response.get("UnprocessedKeys", {}).get(state_table_name)
 
     return versions
 
 
 def _record_enqueued_version(state_table, finding_id, updated_at):
-    """Persist an enqueue checkpoint only after SQS accepted the message."""
+    """Persist an enqueue checkpoint only after SQS accepted the message.
+
+    RowVersion records the row format the worker will write, so raising
+    UNUSED_ROW_VERSION queues every finding once more.
+    """
     state_table.update_item(
         Key={"WorkKey": _finding_work_key(finding_id)},
         UpdateExpression=(
-            "SET LastEnqueuedUpdatedAt = :updated_at, LastEnqueuedAt = :now, "
-            "UpdatedAt = :now"
+            "SET LastEnqueuedUpdatedAt = :updated_at, RowVersion = :row_version, "
+            "LastEnqueuedAt = :now, UpdatedAt = :now"
         ),
         ExpressionAttributeValues={
             ":updated_at": updated_at,
+            ":row_version": UNUSED_ROW_VERSION,
             ":now": int(time.time()),
         },
     )
@@ -189,7 +227,11 @@ def _send_work_batch(state_table, messages):
 
 
 def _queue_changed_summaries(state_table, summaries, cycle_id):
-    """Enqueue tracked summaries whose version has not already been queued."""
+    """Enqueue tracked summaries whose version has not already been queued.
+
+    A summary is queued again when its updatedAt changed or when its
+    checkpoint was written for an older row format (UNUSED_ROW_VERSION).
+    """
     if not summaries:
         return 0, 0
 
@@ -201,7 +243,7 @@ def _queue_changed_summaries(state_table, summaries, cycle_id):
         summary
         for summary in summaries
         if checkpoint_versions.get(_finding_work_key(summary["id"]))
-        != _iso(summary.get("updatedAt"))
+        != (_iso(summary.get("updatedAt")), UNUSED_ROW_VERSION)
     ]
 
     for start in range(0, len(changed), 10):
@@ -223,7 +265,7 @@ def _queue_changed_summaries(state_table, summaries, cycle_id):
 
 
 def _delete_stale_unused_rows(unused_findings_table, active_ids):
-    """Delete rows that are no longer active tracked unused-role findings."""
+    """Delete rows that are no longer active tracked unused-access role findings."""
     existing_items = _scan_all(unused_findings_table, ProjectionExpression="FindingId")
     stale_ids = {
         item["FindingId"] for item in existing_items if item["FindingId"] not in active_ids
@@ -238,7 +280,7 @@ def _delete_stale_unused_rows(unused_findings_table, active_ids):
 
 
 def unused_role_dispatcher_handler(event, context):
-    """List and queue changed active tracked unused IAM-role finding summaries.
+    """List and queue changed active tracked unused-access role finding summaries.
 
     A conditional lease prevents frequent EventBridge schedules from listing and
     enqueuing the same backlog concurrently. Detail retrieval is deliberately
@@ -270,7 +312,7 @@ def unused_role_dispatcher_handler(event, context):
             analyzerArn=UNUSED_ACCESS_ANALYZER_ARN,
             filter={
                 "status": {"eq": ["ACTIVE"]},
-                "findingType": {"eq": ["UnusedIAMRole"]},
+                "findingType": {"eq": list(UNUSED_FINDING_TYPES)},
                 "resourceType": {"eq": ["AWS::IAM::Role"]},
             },
         ):
@@ -312,10 +354,38 @@ def unused_role_dispatcher_handler(event, context):
 
 
 def _output_is_current(unused_findings_table, finding_id, summary_updated_at):
+    """Return whether the stored row already holds this finding version in the current row format."""
     response = unused_findings_table.get_item(
-        Key={"FindingId": finding_id}, ProjectionExpression="UpdatedAt"
+        Key={"FindingId": finding_id}, ProjectionExpression="UpdatedAt, RowVersion"
     )
-    return response.get("Item", {}).get("UpdatedAt") == summary_updated_at
+    item = response.get("Item", {})
+    row_version = item.get("RowVersion")
+    return (
+        item.get("UpdatedAt") == summary_updated_at
+        and row_version is not None
+        and int(row_version) == UNUSED_ROW_VERSION
+    )
+
+
+def _get_unused_finding(client, finding_id):
+    """Return GetFindingV2 for finding_id with every findingDetails page merged.
+
+    An UnusedPermission finding has one findingDetails entry per service, so a
+    broad role's details span several pages. Each page waits one rate-limit
+    slot, which keeps UNUSED_ROLE_WORKER_RPS a strict limit on API calls.
+    """
+    details, next_token = [], None
+    while True:
+        time.sleep(UNUSED_WORKER_DELAY_SECONDS)
+        page, _ = fetch_finding_detail(
+            client, UNUSED_ACCESS_ANALYZER_ARN, finding_id, next_token=next_token
+        )
+        details.extend(page.get("findingDetails", []))
+        next_token = page.get("nextToken")
+        if not next_token:
+            finding_v2 = dict(page, findingDetails=details)
+            finding_v2.pop("nextToken", None)
+            return finding_v2
 
 
 def _process_work_record(client, unused_findings_table, record):
@@ -331,12 +401,11 @@ def _process_work_record(client, unused_findings_table, record):
     if _output_is_current(unused_findings_table, finding_id, summary_updated_at):
         return "already_current"
 
-    time.sleep(UNUSED_WORKER_DELAY_SECONDS)
-    finding_v2, _ = fetch_finding_detail(client, UNUSED_ACCESS_ANALYZER_ARN, finding_id)
+    finding_v2 = _get_unused_finding(client, finding_id)
 
     if (
         finding_v2.get("status") != "ACTIVE"
-        or finding_v2.get("findingType") != "UnusedIAMRole"
+        or finding_v2.get("findingType") not in UNUSED_FINDING_TYPES
         or finding_v2.get("resourceType") != "AWS::IAM::Role"
     ):
         unused_findings_table.delete_item(Key={"FindingId": finding_id})

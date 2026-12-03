@@ -34,7 +34,7 @@ Run with:
 import os
 import re
 import shutil
-import subprocess
+import subprocess  # nosec B404 - only used to run cfn-lint on fixed template paths (see CfnLintTest)
 import unittest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -213,7 +213,7 @@ class CfnLintTest(unittest.TestCase):
         cfn_lint = shutil.which("cfn-lint")
         if cfn_lint is None:
             self.skipTest("cfn-lint is not installed; skipping lint of modified templates")
-        result = subprocess.run(
+        result = subprocess.run(  # nosec B603 - no shell; cfn-lint from PATH and the fixed MODIFIED_TEMPLATES list
             [cfn_lint] + MODIFIED_TEMPLATES,
             cwd=REPO_ROOT,
             capture_output=True,

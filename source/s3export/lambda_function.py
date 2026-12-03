@@ -5,11 +5,14 @@ import json
 import uuid
 from botocore.exceptions import ClientError
 
-# This function uses the standard python csv library, semgrep may flag this as a potential for a malicious csv to be
-# created, however all csv generation is programmatic with no user input so the risk is low
+# These CSVs use the standard csv module rather than defusedcsv. Values do include names that
+# people set (IAM Identity Center users and groups, IAM roles, tags), but the files are only read
+# by the Neptune Analytics bulk import from the private export bucket, never opened in a
+# spreadsheet, so formula injection doesn't apply. defusedcsv would prefix values starting with
+# = + - @ and change the property values stored in the graph.
 def convert_to_csv(items, table_headers, csv_headers, generate_uuid=False, label=None, skip_if_missing=None):
     csv_buffer = io.StringIO()
-    writer = csv.writer(csv_buffer)
+    writer = csv.writer(csv_buffer)  # nosemgrep: use-defusedcsv  # Neptune bulk-loads these files; no spreadsheet opens them
     writer.writerow(csv_headers)
     
     writer = csv.DictWriter(csv_buffer, fieldnames=table_headers, extrasaction='ignore')
@@ -53,21 +56,45 @@ def remove_duplicates_from_items(items, unique_key_fields):
     
     return list(unique_items.values())
 
-def export_dynamodb_to_s3(dynamodb_table, s3_bucket, s3_key, table_headers, csv_headers, generate_uuid=False, label=None, dedup_fields=None, skip_if_missing=None, exclude_field_values=None):
+def scan_all_items(table, projection=None):
+    """Return every item in a DynamoDB table.
+
+    A Scan returns at most 1 MB per call, so this follows LastEvaluatedKey to
+    read every row rather than only the first page. ``projection`` is an
+    optional list of attribute names to read instead of whole items, which
+    keeps large attributes (such as unused-access action lists) out of memory
+    when an export doesn't need them.
+    """
+    kwargs = {}
+    if projection:
+        names = {f"#p{index}": name for index, name in enumerate(projection)}
+        kwargs = {"ProjectionExpression": ", ".join(names), "ExpressionAttributeNames": names}
+    response = table.scan(**kwargs)
+    items = response['Items']
+    while 'LastEvaluatedKey' in response:
+        response = table.scan(ExclusiveStartKey=response['LastEvaluatedKey'], **kwargs)
+        items.extend(response['Items'])
+    return items
+
+
+def export_dynamodb_to_s3(dynamodb_table, s3_bucket, s3_key, table_headers, csv_headers, generate_uuid=False, label=None, dedup_fields=None, skip_if_missing=None, exclude_field_values=None, projection=None):
     """Export a DynamoDB table to a Neptune CSV, optionally excluding rows.
 
     ``exclude_field_values`` maps a source attribute to the set of values that
     must not appear in the export. It is applied before deduplication so node
     projections can exclude a type without changing the finding table or any
     relationship CSV that uses the same source rows.
+
+    ``projection`` lists the attributes to read (see scan_all_items). It must
+    include every attribute the export uses: the table headers other than the
+    generated UniqueId and Label, and any dedup, skip or exclude fields.
     """
     print(f"Exporting {dynamodb_table} to {s3_bucket}/{s3_key}")
     dynamodb = boto3.resource('dynamodb')
     s3 = boto3.client('s3')
     s3.delete_object(Bucket=s3_bucket, Key=s3_key)
     table = dynamodb.Table(dynamodb_table)
-    response = table.scan()
-    items = response['Items']
+    items = scan_all_items(table, projection)
     if items:
         if exclude_field_values:
             items = [
@@ -83,6 +110,68 @@ def export_dynamodb_to_s3(dynamodb_table, s3_bucket, s3_key, table_headers, csv_
             csv_data = convert_to_csv(items, table_headers, csv_headers, generate_uuid, label, skip_if_missing)
             s3.put_object(Bucket=s3_bucket, Key=s3_key, Body=csv_data)
             print(f"Data exported to S3: {s3_bucket}/{s3_key}")
+
+# Node ids for the unused actions of unused-access findings. The prefix keeps
+# them apart from every other node id in the graph (ARNs, IdC ids, finding ids,
+# account ids).
+AWS_ACTION_ID_PREFIX = "awsaction:"
+UNUSED_PERMISSION_KEYS = (
+    "AriaIdCUnusedAAActions.csv",
+    "AriaUnusedAAActions_Edge.csv",
+)
+# Files an earlier version wrote for AwsService nodes and HAS_UNUSED_SERVICE
+# edges. The graph import loads every file in the export bucket, so they are
+# deleted on each run; otherwise a bucket that still holds them would keep
+# importing those nodes and edges.
+RETIRED_UNUSED_PERMISSION_KEYS = (
+    "AriaIdCUnusedAAServices.csv",
+    "AriaUnusedAAServices_Edge.csv",
+)
+
+
+def _split_list(value):
+    """Split a ', '-joined UnusedActions value into its entries."""
+    return [entry.strip() for entry in (value or "").split(",") if entry.strip()]
+
+
+def export_unused_permission_graph(s3_bucket):
+    """Export the unused actions of unused-access findings as nodes and edges.
+
+    Writes (:AwsAction {action, servicenamespace}) nodes, one per distinct
+    action, and (:UnusedAccessFinding)-[:HAS_UNUSED_ACTION]->(:AwsAction)
+    edges. They are built from each finding row's UnusedActions, so a finding
+    whose action list was cut (UnusedActionsTruncated) only has edges to the
+    actions that were stored. Unused services stay a property of the finding
+    (unusedservices) rather than nodes. Both files are always rewritten,
+    header-only when there are no findings, so a finding that has gone leaves
+    no stale node or edge behind.
+    """
+    print("Exporting unused actions of AriaIdCUnusedAAFindings")
+    dynamodb = boto3.resource('dynamodb')
+    s3 = boto3.client('s3')
+    items = scan_all_items(dynamodb.Table("AriaIdCUnusedAAFindings"), ["FindingId", "UnusedActions"])
+    actions, action_edges = {}, []
+    for item in items:
+        finding_id = item["FindingId"]
+        for action in _split_list(item.get("UnusedActions")):
+            node_id = AWS_ACTION_ID_PREFIX + action
+            actions[node_id] = {"Id": node_id, "Action": action, "ServiceNamespace": action.split(":", 1)[0]}
+            action_edges.append({"FindingId": finding_id, "ToId": node_id})
+
+    files = {
+        "AriaIdCUnusedAAActions.csv": convert_to_csv(
+            sorted(actions.values(), key=lambda n: n["Id"]), ["Id", "Action", "ServiceNamespace", "Label"],
+            ["~id", "action:String", "servicenamespace:String", "~label"], label="AwsAction"),
+        "AriaUnusedAAActions_Edge.csv": convert_to_csv(
+            action_edges, ["UniqueId", "FindingId", "ToId", "Label"], ["~id", "~from", "~to", "~label"],
+            generate_uuid=True, label="HAS_UNUSED_ACTION"),
+    }
+    for key in UNUSED_PERMISSION_KEYS:
+        s3.put_object(Bucket=s3_bucket, Key=key, Body=files[key])
+        print(f"Data exported to S3: {s3_bucket}/{key}")
+    for key in RETIRED_UNUSED_PERMISSION_KEYS:
+        s3.delete_object(Bucket=s3_bucket, Key=key)
+
 
 def check_table_has_items(dynamodb_table):
     try:
@@ -173,8 +262,8 @@ def lambda_handler(event, context):
     # Only export Unused Access Analyzer Findings if the table has items
     if check_table_has_items("AriaIdCUnusedAAFindings"):
         #Export UnusedAccessAnalyzerFindings to csv file
-        table_headers = ["FindingId", "ResourceARN", "FindingType", "AccessType", "ResourceType", "Status", "NumberOfUnusedActions", "NumberOfUnusedServices", "Label"]
-        csv_headers = ["~id", "resourcearn:String", "findingtype:String", "accesstype:String", "resourcetype:String",  "status:String", "numberofunusedactions:String", "numberofunusedservices:String", "~label"]
+        table_headers = ["FindingId", "ResourceARN", "FindingType", "AccessType", "ResourceType", "Status", "NumberOfUnusedActions", "NumberOfUnusedServices", "UnusedServices", "UnusedActions", "UnusedActionsTruncated", "LastAccessed", "Label"]
+        csv_headers = ["~id", "resourcearn:String", "findingtype:String", "accesstype:String", "resourcetype:String",  "status:String", "numberofunusedactions:String", "numberofunusedservices:String", "unusedservices:String", "unusedactions:String", "unusedactionstruncated:String", "lastaccessed:String", "~label"]
         export_dynamodb_to_s3("AriaIdCUnusedAAFindings", s3_bucket, "AriaIdCUnusedAAFindings.csv", table_headers, csv_headers,label="UnusedAccessFinding")
 
     # Only export External Access Analyzer Findings if the table has items
@@ -523,8 +612,14 @@ def lambda_handler(event, context):
             table_headers, 
             csv_headers,
             generate_uuid=True,
-            label="HAS_UNUSED_ACCESS"
+            label="HAS_UNUSED_ACCESS",
+            # Read only the edge's two ids, not the finding rows' action lists.
+            projection=["ResourceARN", "FindingId"],
         )
+
+    # Unused actions as nodes and edges. Run even when the table is
+    # empty so the files are rewritten header-only rather than left stale.
+    export_unused_permission_graph(s3_bucket)
 
     return {
         'statusCode': 200,

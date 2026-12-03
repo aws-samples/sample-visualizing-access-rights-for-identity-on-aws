@@ -4,12 +4,30 @@ Run this in the Management account to deploy a CloudFormation stackset that will
 
 *Caveat: Skip step 1 if your AWS IAM Identity Center is running in your management account and you have NOT delegated the administration to a member account*
 
+> **The two Lambda execution-role ARNs are predictable - you do not need to wait
+> for the main stack to deploy.** The `GetIamRoles` and `GetTrustPolicies`
+> execution roles are created with fixed, deterministic names derived from your
+> ARIA-gv stack name, so you can compute their ARNs up front and create this
+> StackSet in parallel with (or before) the main deployment:
+>
+> ```
+> arn:aws:iam::<aria-gv-account-id>:role/<aria-gv-stack-name>-GetIAMRolesExecutionRole
+> arn:aws:iam::<aria-gv-account-id>:role/<aria-gv-stack-name>-GetTrustPoliciesExecutionRole
+> ```
+>
+> where `<aria-gv-account-id>` is the account you deploy ARIA-gv into and
+> `<aria-gv-stack-name>` is the stack name you pass to `deploy-nested-stacks.sh`
+> (default `aria-gv-setup`). These ARNs are also published as the
+> `GetIAMRolesLambdaFunctionExecutionRoleArn` and
+> `GetTrustPoliciesLambdaFunctionExecutionRoleArn` outputs of the deployed stack
+> if you prefer to copy them from there.
+
 #### 1. Create stackset
 
 **NOTE:**
 * Replace `<delegated-IdC-management-account-id>` with the 12-digit account ID that you have nominated as the administration account for AWS IAM Identity Center
-* Replace `<arn-getiamroles-lambda-execution-role>` with the IAM Role Arn for the GetIamRoles Lambda function - see the CloudFormation output of the Aria-Setup stack for `GetIAMRolesLambdaFunctionExecutionRoleArn`
-* Replace `<arn-gettrustpolicies-lambda-execution-role>` with the IAM Role Arn for the GetTrustPolicies Lambda function - see the CloudFormation output of the Aria-Setup stack for `GetTrustPoliciesLambdaFunctionExecutionRoleArn`
+* Replace `<arn-getiamroles-lambda-execution-role>` with the GetIamRoles execution-role ARN computed above (`arn:aws:iam::<aria-gv-account-id>:role/<aria-gv-stack-name>-GetIAMRolesExecutionRole`)
+* Replace `<arn-gettrustpolicies-lambda-execution-role>` with the GetTrustPolicies execution-role ARN computed above (`arn:aws:iam::<aria-gv-account-id>:role/<aria-gv-stack-name>-GetTrustPoliciesExecutionRole`)
 
 ```
 aws cloudformation create-stack-set \
@@ -38,7 +56,7 @@ aws cloudformation create-stack-instances \
 
 In the management account you must manually deploy the cloudformation stack using file `idc-iam-inventory-role.yaml`
 
-**Note:**
-* Replace `arn:aws:iam::<01234567890>:role/<stack-name>-GetIAMRolesLambdaExecutionRole-<randomchars>` in the CloudFormation parameter screen with the IAM Role Arn for the GetIamRoles Lambda function - see the CloudFormation output for `GetIAMRolesLambdaFunctionExecutionRoleArn` for the required Arn
-* Replace `arn:aws:iam::<01234567890>:role/<stack-name>-GetTrustPoliciesExecutionRole-<randomchars>` in the CloudFormation parameter screen with the IAM Role Arn for the GetTrustPolicies Lambda function - see the CloudFormation output for `GetTrustPoliciesLambdaFunctionExecutionRoleArn` for the required Arn
+**Note:** use the same two deterministic execution-role ARNs described at the top of this guide:
+* Set the GetIamRoles parameter to `arn:aws:iam::<aria-gv-account-id>:role/<aria-gv-stack-name>-GetIAMRolesExecutionRole`
+* Set the GetTrustPolicies parameter to `arn:aws:iam::<aria-gv-account-id>:role/<aria-gv-stack-name>-GetTrustPoliciesExecutionRole`
 

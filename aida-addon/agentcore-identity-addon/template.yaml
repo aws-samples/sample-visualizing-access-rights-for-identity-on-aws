@@ -1,0 +1,1175 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  ARIA-gv AgentCore identity add-on (the nested stack Collector of aida-addon/aida-stack.yaml). Layers Amazon
+  Bedrock AgentCore agent identities (runtimes, gateways, targets, and
+  InvokeAgentRuntime/InvokeGateway edges) onto an existing ARIA-gv Neptune
+  graph with the AidaStateMachine Step Functions workflow (inventory, then
+  CSV export). Modifies nothing in the ARIA-gv stacks; references an existing
+  ARIA deployment by export-bucket name and export-state-machine ARN.
+
+Parameters:
+  ExportBucketName:
+    Type: String
+    Description: Name of the existing ARIA-gv Neptune export S3 bucket (SSM aria-export-bucket).
+  ExportStateMachineArn:
+    Type: String
+    Default: ""
+    Description: >-
+      ARN of ARIA's AriaExportGraphStateMachine. If set and TriggerExport=true,
+      AidaStateMachine starts it after writing CSVs so the graph imports them.
+  NamePrefix:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional: only ingest AgentCore runtimes and gateways whose name starts with this
+      prefix. "" (default) = every runtime and gateway in the account.
+  TagKey:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional: only ingest runtimes and gateways carrying this tag key (for example
+      "aria:track"). "" (default) = no tag filter.
+  TagValue:
+    Type: String
+    Default: ""
+    Description: "Optional: with TagKey, require this exact tag value. Empty = any value."
+  InventoryTablePrefix:
+    Type: String
+    Default: AriaAgentCore
+    AllowedPattern: "^[A-Za-z0-9_.-]{1,200}$"
+    Description: >-
+      Prefix of the DynamoDB inventory tables (<prefix>Agents, <prefix>Gateways, ..., <prefix>Runs), created by
+      inventory.yaml. Required: the inventory steps store what they collect there and the export step reads it.
+  RegistryIntegration:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Read AWS Agent Registry record status for each agent. Fail-soft; "false" skips the calls.
+  DisplayStripPrefix:
+    Type: String
+    Default: "AgentIdGraph"
+    Description: >-
+      Project family prefix removed from agent and gateway display names: everything matching
+      ^<prefix>[A-Za-z]*[_-] (AgentIdGraphAida_Orchestrator becomes Orchestrator, AgentIdGraphAida-AidaGW
+      becomes AidaGW). "" = keep names as they are.
+  DisplayAccountSuffix:
+    Type: String
+    Default: "non-home"
+    AllowedValues: ["non-home", "aliased", "never"]
+    Description: >-
+      Whether agents outside the collector's own account get a "-<account name>" suffix on their display
+      name (the account's name in AriaAccountsTable): non-home (default; the account id when the account has no
+      name), aliased (only when the account has a name), never (plain names; they must then be unique across
+      accounts).
+  BucketInventory:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Inventory S3 buckets (tags, bucket policies) and expand wildcard s3 grants to them. Fail-soft.
+  BucketScope:
+    Type: String
+    Default: "classified"
+    AllowedValues: ["classified", "all"]
+    Description: >-
+      classified (default) inventories only buckets that carry a data-classification tag; all inventories
+      every bucket (CDK bootstrap buckets are always skipped).
+  DatasetBuckets:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional dataset=bucket pairs, comma-separated, that tell the graph which bucket holds which dataset
+      (for example "research=research-data-111122223333"). Otherwise the bucket tag "dataset" or a
+      "<dataset>-data" name prefix is used.
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365]
+  FunctionTimeoutSeconds:
+    Type: Number
+    Default: 300
+    MinValue: 30
+    MaxValue: 900
+    Description: Timeout of each AidaStateMachine step (inventory and export functions).
+  FunctionMemoryMb:
+    Type: Number
+    Default: 256
+    MinValue: 128
+    MaxValue: 3008
+    Description: Memory of the inventory and export functions.
+  TriggerExport:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Whether AidaStateMachine starts the ARIA export state machine after writing CSVs.
+  SourceBucket:
+    Type: String
+    Description: S3 bucket holding the collector deployment zip (collector.py + aida/, used by both functions).
+  SourceKey:
+    Type: String
+    Default: "agentcore-identity-collector.zip"
+    Description: S3 key of the collector Lambda deployment zip.
+  ScheduleExpression:
+    Type: String
+    Default: ""
+    Description: Optional EventBridge schedule (e.g. "rate(1 day)") that starts AidaStateMachine. "" = no schedule.
+  AccountScope:
+    Type: String
+    Default: "organization"
+    AllowedValues: ["organization", "account"]
+    Description: >-
+      organization (default): inventory this account and every ACTIVE account of ARIA-gv's account table
+      (AriaAccountsTable, which ARIA-gv fills from AWS Organizations), each other account through its read-only
+      role MemberRoleName (cross-account-read-role.yaml, deployed to the organization with a StackSet). An
+      account whose role cannot be assumed is recorded as an error of the run and keeps its last inventory.
+      account: only this account.
+  MemberRoleName:
+    Type: String
+    Default: "AriaAgentGraphReadOnly"
+    AllowedPattern: '^[\w+=,.@-]{1,64}$'
+    Description: >-
+      Name of the read-only role (cross-account-read-role.yaml, parameter RoleName) in every other account of
+      the organization. Used with AccountScope organization.
+  AccountConcurrency:
+    Type: String
+    Default: "20"
+    AllowedValues: ["5", "10", "20", "40"]
+    Description: >-
+      Accounts the state machine reads at the same time (child executions of the Accounts map, each reading one
+      account at a time). The inventory function's reserved concurrency follows it (5 per account plus 2, see
+      Mappings), so the account's Lambda concurrency quota must leave room for that.
+  AriaAccountsTable:
+    Type: String
+    Default: "AriaIdCAccounts"
+    AllowedPattern: "^[A-Za-z0-9_.-]{3,255}$"
+    Description: >-
+      ARIA-gv's account table in this account and region (AccountId, Name, Status). Used with AccountScope
+      organization; its account names label the agents of other accounts in display names.
+
+Mappings:
+  # AccountConcurrency -> reserved concurrency of the inventory function: 5 for each account being read at once
+  # (its parallel steps: Runtimes, Gateways then Policies, Credentials, Buckets, Registry), plus 1 for the Prepare
+  # step of an execution started in the meantime (it has to run to report the clash), plus 1 spare.
+  AccountConcurrency:
+    "5": { Reserved: 27 }
+    "10": { Reserved: 52 }
+    "20": { Reserved: 102 }
+    "40": { Reserved: 202 }
+
+Conditions:
+  HasStateMachine: !Not [!Equals [!Ref ExportStateMachineArn, ""]]
+  HasSchedule: !Not [!Equals [!Ref ScheduleExpression, ""]]
+  IsOrganizationScope: !Equals [!Ref AccountScope, "organization"]
+
+# The collector runs as the AidaStateMachine Step Functions workflow:
+#   1. Inventory steps (CollectorFunction, with the read-only role CollectorRole), per account where that applies:
+#      runtimes, gateways -> policy engines / Cedar policies, credential providers and buckets, then the
+#      registry, the roles, unused-access findings and external services. Each step saves what it collects
+#      to the DynamoDB inventory tables (<InventoryTablePrefix>*, inventory.yaml), tagged with the run id, and
+#      returns only a small summary (Step Functions passes at most 256 KB between states).
+#   2. Export step (ExportFunction, role ExportRole): reads the run's inventory from the tables, derives the edges
+#      and writes the node and edge CSVs to the ARIA export bucket. Then, if TriggerExport=true, it starts
+#      ARIA's AriaExportGraphStateMachine, which imports them.
+#
+# NOTE: the Lambda functions, log groups, schedule and state machine have fixed physical names
+# (aria-agentcore-identity-collector, aria-agentcore-identity-export, AidaStateMachine), so there can only be
+# one add-on stack per account and region. Don't rename them, because existing deployments depend on them.
+Resources:
+  # ---- encryption ----
+  # Customer managed key (with rotation) for the two functions' log groups and environments, because the logs
+  # name the agents, roles and accounts the inventory reads. It's deleted with the stack, like the log groups it
+  # protects. The inventory tables have their own key (inventory.yaml), so each template can still be deployed alone.
+  AddonKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Description: Encrypts the log groups and environments of the AgentCore identity add-on functions
+      EnableKeyRotation: true
+      PendingWindowInDays: 7   # the log groups it protects are deleted with it
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          # The default key policy statement: this account's IAM policies decide who can administer and use the key,
+          # so it can never become unmanageable. That statement requires "kms:*" and Resource "*" (meaning this key).
+          # The functions' roles get their access to the key in their own policies below; naming them here would
+          # create a dependency cycle (key -> role -> log group -> key). Lambda encrypts the environments through a
+          # grant it creates with the deployer's permissions, so the roles need nothing for that.
+          - Sid: AccountAdministers
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action: "kms:*"
+            Resource: "*"
+          # CloudWatch Logs encrypts and decrypts the two log groups' events. The action list comes from the
+          # CloudWatch Logs guide, and the encryption context limits it to these two log groups. Their ARNs are
+          # written out because a !GetAtt of the log groups would be circular, since they reference this key.
+          - Sid: CloudWatchLogsForTheFunctionLogGroups
+            Effect: Allow
+            Principal: { Service: !Sub "logs.${AWS::Region}.amazonaws.com" }
+            Action: ["kms:Encrypt", "kms:Decrypt", "kms:ReEncrypt*", "kms:GenerateDataKey*", "kms:Describe*"]
+            Resource: "*"
+            Condition:
+              ArnEquals:
+                "kms:EncryptionContext:aws:logs:arn":
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/aria-agentcore-identity-collector"
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/aria-agentcore-identity-export"
+      Tags:
+        - { Key: aria, Value: agentcore-addon }
+
+  # ---- inventory function (read-only on the inventoried accounts) ----
+  CollectorLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: /aws/lambda/aria-agentcore-identity-collector
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !GetAtt AddonKey.Arn
+
+  CollectorRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W11
+            reason: >-
+              Only the List actions that have no resource type (statement ListWithoutResourceType) use "*"; every
+              other statement names this account's resources.
+          - id: W76
+            reason: >-
+              One read-only inventory policy across AgentCore, IAM, S3, Lambda, SNS, Access Analyzer and the
+              inventory tables, each statement scoped and commented; splitting it would not narrow any grant.
+    Properties:
+      # The cross-account read roles (cross-account-read-role.yaml) trust this path, not this role's ARN, so
+      # keep it, and don't give it to any other role in this stack.
+      Path: /aria-agentcore/
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: aria-agentcore-identity-collector
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # These List actions have no resource type (Service Authorization Reference), so they need "*".
+              - Sid: ListWithoutResourceType
+                Effect: Allow
+                Action:
+                  - bedrock-agentcore:ListAgentRuntimes
+                  - bedrock-agentcore:ListGateways
+                  - bedrock-agentcore:ListPolicyEngines
+                  - agent-registry:ListRegistries
+                  - s3:ListAllMyBuckets
+                  - access-analyzer:ListAnalyzers
+                Resource: "*"
+              # Discover AgentCore runtimes, gateways, targets, Cedar policies and workload identities (read-only).
+              - Sid: AgentCoreRead
+                Effect: Allow
+                Action:
+                  - bedrock-agentcore:GetAgentRuntime
+                  - bedrock-agentcore:GetGateway
+                  - bedrock-agentcore:ListGatewayTargets
+                  - bedrock-agentcore:GetGatewayTarget
+                  - bedrock-agentcore:ListPolicies
+                  - bedrock-agentcore:GetPolicy
+                  - bedrock-agentcore:GetWorkloadIdentity
+                  - bedrock-agentcore:ListTagsForResource
+                  - bedrock-agentcore:ListOauth2CredentialProviders
+                  - bedrock-agentcore:ListApiKeyCredentialProviders
+                  # client id of CustomOauth2 / CognitoOauth2 providers (matched to a JWT gateway's allowedClients);
+                  # the response only names the secret's ARN, and no secretsmanager action is granted
+                  - bedrock-agentcore:GetOauth2CredentialProvider
+                # every runtime, gateway, policy engine, identity and credential provider: the inventory reads them all
+                Resource: !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*"
+              # Read AWS Agent Registry record status for the tracked agents (read-only; a failure doesn't stop the run).
+              - Sid: AgentRegistryRead
+                Effect: Allow
+                Action: agent-registry:ListRegistryRecords
+                Resource: !Sub "arn:${AWS::Partition}:agent-registry:${AWS::Region}:${AWS::AccountId}:registry/*"
+              # Tags of SNS topics an agent role can publish to (a topic tagged aria-integration=slack shows up as Slack).
+              # Covers every topic in this account, since any of them can appear in a role policy. Other accounts' topics are skipped.
+              - Sid: SnsTopicTags
+                Effect: Allow
+                Action: sns:ListTagsForResource
+                Resource: !Sub "arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:*"
+              # Inventory the account's S3 buckets: tags (data-classification) and bucket policy (read-only; a failure
+              # doesn't stop the run). No object access: the collector never reads or lists objects.
+              - Sid: S3InventoryRead
+                Effect: Allow
+                Action:
+                  - s3:GetBucketTagging
+                  - s3:GetBucketPolicy
+                # Bucket ARNs carry no account id, so the account is checked with s3:ResourceAccount instead.
+                Resource: !Sub "arn:${AWS::Partition}:s3:::*"
+                Condition:
+                  StringEquals: { "s3:ResourceAccount": !Ref AWS::AccountId }
+              # Execution role of each gateway-target Lambda (HAS_ROLE edge). Any function in the account can be a
+              # target, so this covers all of them. The response also includes the function's environment, which the collector discards.
+              - Sid: LambdaRead
+                Effect: Allow
+                Action: lambda:GetFunctionConfiguration
+                Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:*"
+              # Trust and permission policies of every role (any role can be an agent's or a target's execution
+              # role) and of the customer and AWS managed policies attached to them (node details, edges).
+              - Sid: IamRead
+                Effect: Allow
+                Action:
+                  - iam:GetRole
+                  - iam:ListRolePolicies
+                  - iam:GetRolePolicy
+                  - iam:ListAttachedRolePolicies
+                  - iam:GetPolicy
+                  - iam:GetPolicyVersion
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*"
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/*"
+                  - !Sub "arn:${AWS::Partition}:iam::aws:policy/*"
+              # IAM Access Analyzer unused-access findings for the agent roles (skipped without error if there's no analyzer).
+              # ListFindingsV2 / GetFindingV2 are authorized as ListFindings / GetFinding.
+              - Sid: AccessAnalyzerRead
+                Effect: Allow
+                Action:
+                  - access-analyzer:ListFindings
+                  - access-analyzer:GetFinding
+                Resource: !Sub "arn:${AWS::Partition}:access-analyzer:${AWS::Region}:${AWS::AccountId}:analyzer/*"
+              # Prepare lists the running AidaStateMachine executions so that only one run goes ahead at a time. The
+              # ARN is built from the fixed name, because a !Ref would be circular (the state machine invokes CollectorFunction).
+              - Sid: AidaRunsList
+                Effect: Allow
+                Action: states:ListExecutions
+                Resource: !Sub "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:AidaStateMachine"
+              # Store each step's inventory in the DynamoDB inventory tables, and read the earlier steps' items.
+              # Runs holds the run's step status and its account list (BatchWriteItem / BatchGetItem are for the batches).
+              - Sid: InventoryTablesReadWrite
+                Effect: Allow
+                Action:
+                  - dynamodb:UpdateItem
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:BatchWriteItem
+                  - dynamodb:BatchGetItem
+                  - dynamodb:Scan
+                Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${InventoryTablePrefix}*"
+              # The tables are encrypted with inventory.yaml's key. DynamoDB decrypts each table's table key with
+              # the caller's permissions (and caches it per caller); the table's own data keys are protected by
+              # that table key, not by KMS. The inventory stack doesn't pass its key ARN to this one (the stand-alone
+              # deploy.sh deploys the two templates as separate stacks), so the resource is any key in this
+              # account, narrowed to the calls DynamoDB makes for the inventory tables: kms:ViaService, plus the
+              # table name DynamoDB puts in the encryption context.
+              - Sid: InventoryKeyThroughDynamoDb
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource: !Sub "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*"
+                Condition:
+                  StringEquals:
+                    "kms:ViaService": !Sub "dynamodb.${AWS::Region}.amazonaws.com"
+                  StringLike:
+                    "kms:EncryptionContext:aws:dynamodb:tableName": !Sub "${InventoryTablePrefix}*"
+              # DescribeKey has no encryption context, so it gets its own statement (DynamoDB only).
+              - Sid: InventoryKeyDescribeThroughDynamoDb
+                Effect: Allow
+                Action: kms:DescribeKey
+                Resource: !Sub "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*"
+                Condition:
+                  StringEquals:
+                    "kms:ViaService": !Sub "dynamodb.${AWS::Region}.amazonaws.com"
+              - Sid: LogsWrite
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt CollectorLogGroup.Arn
+              # The log group is encrypted with AddonKey. Lambda writes the function's logs with this role, and
+              # CloudWatch Logs can call KMS on the caller's behalf (kms:ViaService), which then needs the caller's
+              # permission (CloudWatch Logs guide: permissions of the calling IAM principal).
+              - Sid: LogsKeyThroughCloudWatchLogs
+                Effect: Allow
+                Action:
+                  - kms:Encrypt
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                Resource: !GetAtt AddonKey.Arn
+                Condition:
+                  StringEquals:
+                    "kms:ViaService": !Sub "logs.${AWS::Region}.amazonaws.com"
+      Tags:
+        - { Key: aria, Value: agentcore-addon }
+
+  # AccountScope organization: read ARIA-gv's account table, and assume the read-only role in the other accounts.
+  # The role has the same name in every account (a StackSet creates it), so the resource is that name in any
+  # account, limited to accounts in this account's organization (aws:ResourceOrgID). A principal outside an
+  # organization has no aws:PrincipalOrgID, so the statement then allows nothing.
+  CollectorOrganizationAccountsPolicy:
+    Type: AWS::IAM::RolePolicy
+    Condition: IsOrganizationScope
+    Properties:
+      PolicyName: organization-accounts
+      RoleName: !Ref CollectorRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AriaAccountsTableRead
+            Effect: Allow
+            Action: dynamodb:Scan
+            Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AriaAccountsTable}"
+          - Sid: AssumeMemberReadRoles
+            Effect: Allow
+            Action: sts:AssumeRole
+            Resource: !Sub "arn:${AWS::Partition}:iam::*:role/${MemberRoleName}"
+            Condition:
+              StringEquals:
+                "aws:ResourceOrgID": "${aws:PrincipalOrgID}"
+
+  CollectorFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: CollectorLogGroup
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W89
+            reason: It only calls AWS APIs (over TLS); in a VPC it would need a NAT gateway or interface endpoints.
+          - id: W58
+            reason: >-
+              CollectorRole statement LogsWrite grants logs:CreateLogStream and logs:PutLogEvents on this
+              function's log group, which the stack creates; logs:CreateLogGroup is left out on purpose.
+      checkov:
+        skip:
+          - id: CKV_AWS_117
+            comment: It only calls AWS APIs (over TLS); in a VPC it would need a NAT gateway or interface endpoints.
+          - id: CKV_AWS_116
+            comment: >-
+              Invoked synchronously by AidaStateMachine (Step Functions), which retries and records each failure;
+              a dead-letter queue only receives failed asynchronous invocations.
+    Properties:
+      FunctionName: aria-agentcore-identity-collector
+      Description: AidaStateMachine inventory steps (AgentCore, IAM, registry, S3; read-only).
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: aida.steps.inventory_handler
+      Timeout: !Ref FunctionTimeoutSeconds
+      MemorySize: !Ref FunctionMemoryMb
+      # The most AidaStateMachine runs at once: AccountConcurrency accounts at a time with 5 parallel steps each,
+      # plus 2 (see Mappings AccountConcurrency). A throttled step is retried (Lambda.TooManyRequestsException). The
+      # steps that read several accounts in one invocation (Roles, UnusedAccess) use threads instead.
+      ReservedConcurrentExecutions: !FindInMap [AccountConcurrency, !Ref AccountConcurrency, Reserved]
+      Role: !GetAtt CollectorRole.Arn
+      Code:
+        S3Bucket: !Ref SourceBucket
+        S3Key: !Ref SourceKey
+      LoggingConfig:
+        LogGroup: !Ref CollectorLogGroup
+      KmsKeyArn: !GetAtt AddonKey.Arn
+      Environment:
+        Variables:
+          INVENTORY_TABLE_PREFIX: !Ref InventoryTablePrefix
+          AGENTCORE_NAME_PREFIX: !Ref NamePrefix
+          AGENTCORE_TAG_KEY: !Ref TagKey
+          AGENTCORE_TAG_VALUE: !Ref TagValue
+          REGISTRY_INTEGRATION: !Ref RegistryIntegration
+          BUCKET_INVENTORY: !Ref BucketInventory
+          BUCKET_SCOPE: !Ref BucketScope
+          DATASET_BUCKETS: !Ref DatasetBuckets
+          ACCOUNT_SCOPE: !Ref AccountScope
+          MEMBER_ROLE_NAME: !Ref MemberRoleName
+          ARIA_ACCOUNTS_TABLE: !Ref AriaAccountsTable
+          ACCOUNT_CONCURRENCY: !Ref AccountConcurrency
+      Tags:
+        - { Key: aria, Value: agentcore-addon }
+
+  # ---- export function (writes the ARIA export bucket, starts the ARIA export) ----
+  ExportLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: /aws/lambda/aria-agentcore-identity-export
+      RetentionInDays: !Ref LogRetentionDays
+      KmsKeyId: !GetAtt AddonKey.Arn
+
+  ExportRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W76
+            reason: >-
+              Six scoped statements; the score comes from the conditions that limit the two KMS keys to DynamoDB
+              (the inventory tables only) and to CloudWatch Logs. Splitting the policy would not narrow any grant.
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: aria-agentcore-identity-export
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Read the run's inventory from the tables (BatchGetItem for the Runs items of the run's accounts), mark
+              # resources that are no longer seen as removed, and finish the run.
+              - Sid: InventoryTablesRead
+                Effect: Allow
+                Action:
+                  - dynamodb:Scan
+                  - dynamodb:GetItem
+                  - dynamodb:BatchGetItem
+                  - dynamodb:UpdateItem
+                Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${InventoryTablePrefix}*"
+              # inventory.yaml's table key, through DynamoDB only (see CollectorRole InventoryKeyThroughDynamoDb
+              # for why the resource is any key of this account).
+              - Sid: InventoryKeyThroughDynamoDb
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource: !Sub "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*"
+                Condition:
+                  StringEquals:
+                    "kms:ViaService": !Sub "dynamodb.${AWS::Region}.amazonaws.com"
+                  StringLike:
+                    "kms:EncryptionContext:aws:dynamodb:tableName": !Sub "${InventoryTablePrefix}*"
+              - Sid: InventoryKeyDescribeThroughDynamoDb
+                Effect: Allow
+                Action: kms:DescribeKey
+                Resource: !Sub "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*"
+                Condition:
+                  StringEquals:
+                    "kms:ViaService": !Sub "dynamodb.${AWS::Region}.amazonaws.com"
+              # Write Neptune bulk-load CSVs into the ARIA export bucket.
+              - Sid: ExportBucketWrite
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                Resource: !Sub "arn:aws:s3:::${ExportBucketName}/*"
+              - Sid: LogsWrite
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt ExportLogGroup.Arn
+              # The log group's key, through CloudWatch Logs only (see CollectorRole LogsKeyThroughCloudWatchLogs).
+              - Sid: LogsKeyThroughCloudWatchLogs
+                Effect: Allow
+                Action:
+                  - kms:Encrypt
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                Resource: !GetAtt AddonKey.Arn
+                Condition:
+                  StringEquals:
+                    "kms:ViaService": !Sub "logs.${AWS::Region}.amazonaws.com"
+      Tags:
+        - { Key: aria, Value: agentcore-addon }
+
+  CollectorStartExportPolicy:
+    Type: AWS::IAM::RolePolicy
+    Condition: HasStateMachine
+    Properties:
+      PolicyName: start-aria-export
+      RoleName: !Ref ExportRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: [states:StartExecution, states:ListExecutions]
+            Resource: !Ref ExportStateMachineArn
+
+  ExportFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W89
+            reason: It only calls AWS APIs (over TLS); in a VPC it would need a NAT gateway or interface endpoints.
+          - id: W58
+            reason: >-
+              ExportRole statement LogsWrite grants logs:CreateLogStream and logs:PutLogEvents on this function's
+              log group, which the stack creates; logs:CreateLogGroup is left out on purpose.
+      checkov:
+        skip:
+          - id: CKV_AWS_117
+            comment: It only calls AWS APIs (over TLS); in a VPC it would need a NAT gateway or interface endpoints.
+          - id: CKV_AWS_116
+            comment: >-
+              Invoked synchronously by AidaStateMachine (Step Functions), which retries and records each failure;
+              a dead-letter queue only receives failed asynchronous invocations.
+    Properties:
+      FunctionName: aria-agentcore-identity-export
+      Description: AidaStateMachine export steps (Neptune CSVs into the ARIA export bucket, ARIA export start).
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: aida.steps.export_handler
+      Timeout: !Ref FunctionTimeoutSeconds
+      MemorySize: !Ref FunctionMemoryMb
+      # Export and StartAriaExport run one after the other, and Prepare only lets one execution run, so one at a
+      # time is enough. That also stops a retried step from exporting twice at once (it's throttled and retried instead).
+      ReservedConcurrentExecutions: 1
+      Role: !GetAtt ExportRole.Arn
+      Code:
+        S3Bucket: !Ref SourceBucket
+        S3Key: !Ref SourceKey
+      LoggingConfig:
+        LogGroup: !Ref ExportLogGroup
+      KmsKeyArn: !GetAtt AddonKey.Arn
+      Environment:
+        Variables:
+          EXPORT_BUCKET: !Ref ExportBucketName
+          EXPORT_STATE_MACHINE_ARN: !Ref ExportStateMachineArn
+          TRIGGER_EXPORT: !Ref TriggerExport
+          INVENTORY_TABLE_PREFIX: !Ref InventoryTablePrefix
+          # Display names are applied when the graph is built (the account names come with the run). The filters
+          # are only used to word the warning for an empty run.
+          DISPLAY_STRIP_PREFIX: !Ref DisplayStripPrefix
+          DISPLAY_ACCOUNT_SUFFIX: !Ref DisplayAccountSuffix
+          AGENTCORE_NAME_PREFIX: !Ref NamePrefix
+          AGENTCORE_TAG_KEY: !Ref TagKey
+          AGENTCORE_TAG_VALUE: !Ref TagValue
+      Tags:
+        - { Key: aria, Value: agentcore-addon }
+
+  # ---- AidaStateMachine ----
+  AidaStateMachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: states.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: invoke-aida-steps
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - !GetAtt CollectorFunction.Arn
+                  - !Sub "${CollectorFunction.Arn}:*"
+                  - !GetAtt ExportFunction.Arn
+                  - !Sub "${ExportFunction.Arn}:*"
+              # The Accounts map (Distributed Map) runs one child execution of this state machine per batch of accounts. The
+              # ARNs are built from the fixed name, because a !Ref would be circular (the state machine uses this role).
+              - Sid: AccountsMapChildExecutions
+                Effect: Allow
+                Action: states:StartExecution
+                Resource: !Sub "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:AidaStateMachine"
+              - Sid: AccountsMapChildExecutionsDescribe
+                Effect: Allow
+                Action: states:DescribeExecution
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:AidaStateMachine:*"
+                  - !Sub "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:AidaStateMachine/*"
+      Tags:
+        - { Key: aria, Value: agentcore-addon }
+
+  AidaStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: AidaStateMachine
+      StateMachineType: STANDARD
+      RoleArn: !GetAtt AidaStateMachineRole.Arn
+      DefinitionSubstitutions:
+        InventoryFunctionArn: !GetAtt CollectorFunction.Arn
+        ExportFunctionArn: !GetAtt ExportFunction.Arn
+      # JSON rather than a YAML Definition: CloudFormation rejects YAML null values, and ResultPath: null is how the
+      # steps throw away their (staged) results. DefinitionSubstitutions fills in ${InventoryFunctionArn} / ${ExportFunctionArn}.
+      DefinitionString: |
+        {
+          "Comment": "AgentCore identity add-on: inventory AgentCore agents, gateways, roles, identities, outbound auth, gateway policies and registry records, then export the nodes and edges as Neptune CSVs for AriaExportGraphStateMachine. The account list stays on the Runs table and the last state of every branch outputs a short value, so what the states pass on stays far below 256 KiB however many accounts the run reads.",
+          "TimeoutSeconds": 14400,
+          "StartAt": "Prepare",
+          "States": {
+            "Prepare": {
+              "Type": "Task",
+              "Comment": "Accounts to inventory (AccountScope: this account, or every ACTIVE account of ARIA-gv's account table), stored in batches on the Runs table, and the run id (the execution name).",
+              "Resource": "${InventoryFunctionArn}",
+              "Parameters": {
+                "step": "prepare",
+                "runId.$": "$$.Execution.Name",
+                "stateMachineArn.$": "$$.StateMachine.Id"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.AWSLambdaException",
+                    "Lambda.SdkClientException",
+                    "Lambda.TooManyRequestsException"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 4,
+                  "BackoffRate": 2
+                }
+              ],
+              "Next": "Accounts"
+            },
+            "Accounts": {
+              "Type": "Map",
+              "Comment": "One child execution per batch of accounts (Distributed Map; Prepare stores the batches on the Runs table and passes their numbers and the concurrency). Each child has its own execution history, so the number of accounts is not limited by the parent's 25,000 history events.",
+              "Label": "Accounts",
+              "ItemsPath": "$.batches",
+              "MaxConcurrencyPath": "$.concurrency",
+              "ItemSelector": {
+                "runId.$": "$.runId",
+                "region.$": "$.region",
+                "homeAccount.$": "$.homeAccount",
+                "batch.$": "$$.Map.Item.Value"
+              },
+              "ResultPath": null,
+              "Next": "Roles",
+              "ItemProcessor": {
+                "ProcessorConfig": {
+                  "Mode": "DISTRIBUTED",
+                  "ExecutionType": "STANDARD"
+                },
+                "StartAt": "LoadBatch",
+                "States": {
+                  "LoadBatch": {
+                    "Type": "Task",
+                    "Comment": "The batch's accounts, from the Runs table.",
+                    "Resource": "${InventoryFunctionArn}",
+                    "Parameters": {
+                      "step": "batch",
+                      "run.$": "$"
+                    },
+                    "Retry": [
+                      {
+                        "ErrorEquals": [
+                          "Lambda.ServiceException",
+                          "Lambda.AWSLambdaException",
+                          "Lambda.SdkClientException",
+                          "Lambda.TooManyRequestsException"
+                        ],
+                        "IntervalSeconds": 2,
+                        "MaxAttempts": 4,
+                        "BackoffRate": 2
+                      }
+                    ],
+                    "Next": "BatchAccounts"
+                  },
+                  "BatchAccounts": {
+                    "Type": "Map",
+                    "Comment": "The batch's accounts, one after the other.",
+                    "ItemsPath": "$.accounts",
+                    "MaxConcurrency": 1,
+                    "ItemSelector": {
+                      "runId.$": "$.runId",
+                      "region.$": "$.region",
+                      "homeAccount.$": "$.homeAccount",
+                      "account.$": "$$.Map.Item.Value.account",
+                      "roleArn.$": "$$.Map.Item.Value.roleArn"
+                    },
+                    "ResultPath": null,
+                    "OutputPath": "$.runId",
+                    "End": true,
+                    "ItemProcessor": {
+                      "ProcessorConfig": {
+                        "Mode": "INLINE"
+                      },
+                      "StartAt": "AccountInventory",
+                      "States": {
+                        "AccountInventory": {
+                          "Type": "Parallel",
+                          "ResultPath": null,
+                          "OutputPath": "$.account",
+                          "End": true,
+                          "Branches": [
+                            {
+                              "StartAt": "Runtimes",
+                              "States": {
+                                "Runtimes": {
+                                  "Type": "Task",
+                                  "Comment": "Agent runtimes, execution roles, runtime workload (agent) identities.",
+                                  "Resource": "${InventoryFunctionArn}",
+                                  "Parameters": {
+                                    "step": "runtimes",
+                                    "run.$": "$"
+                                  },
+                                  "ResultPath": null,
+                                  "Retry": [
+                                    {
+                                      "ErrorEquals": [
+                                        "Lambda.ServiceException",
+                                        "Lambda.AWSLambdaException",
+                                        "Lambda.SdkClientException",
+                                        "Lambda.TooManyRequestsException"
+                                      ],
+                                      "IntervalSeconds": 2,
+                                      "MaxAttempts": 4,
+                                      "BackoffRate": 2
+                                    }
+                                  ],
+                                  "End": true
+                                }
+                              }
+                            },
+                            {
+                              "StartAt": "Gateways",
+                              "States": {
+                                "Gateways": {
+                                  "Type": "Task",
+                                  "Comment": "Gateways, targets and their outbound auth, gateway identities, gateway policy.",
+                                  "Resource": "${InventoryFunctionArn}",
+                                  "Parameters": {
+                                    "step": "gateways",
+                                    "run.$": "$"
+                                  },
+                                  "ResultPath": null,
+                                  "Retry": [
+                                    {
+                                      "ErrorEquals": [
+                                        "Lambda.ServiceException",
+                                        "Lambda.AWSLambdaException",
+                                        "Lambda.SdkClientException",
+                                        "Lambda.TooManyRequestsException"
+                                      ],
+                                      "IntervalSeconds": 2,
+                                      "MaxAttempts": 4,
+                                      "BackoffRate": 2
+                                    }
+                                  ],
+                                  "Next": "Policies"
+                                },
+                                "Policies": {
+                                  "Type": "Task",
+                                  "Comment": "Policy engines the gateways are enforced by, and their Cedar policies.",
+                                  "Resource": "${InventoryFunctionArn}",
+                                  "Parameters": {
+                                    "step": "policies",
+                                    "run.$": "$"
+                                  },
+                                  "ResultPath": null,
+                                  "Retry": [
+                                    {
+                                      "ErrorEquals": [
+                                        "Lambda.ServiceException",
+                                        "Lambda.AWSLambdaException",
+                                        "Lambda.SdkClientException",
+                                        "Lambda.TooManyRequestsException"
+                                      ],
+                                      "IntervalSeconds": 2,
+                                      "MaxAttempts": 4,
+                                      "BackoffRate": 2
+                                    }
+                                  ],
+                                  "End": true
+                                }
+                              }
+                            },
+                            {
+                              "StartAt": "Credentials",
+                              "States": {
+                                "Credentials": {
+                                  "Type": "Task",
+                                  "Comment": "Outbound auth credential providers (OAuth2 / API key) and their services.",
+                                  "Resource": "${InventoryFunctionArn}",
+                                  "Parameters": {
+                                    "step": "credentials",
+                                    "run.$": "$"
+                                  },
+                                  "ResultPath": null,
+                                  "Retry": [
+                                    {
+                                      "ErrorEquals": [
+                                        "Lambda.ServiceException",
+                                        "Lambda.AWSLambdaException",
+                                        "Lambda.SdkClientException",
+                                        "Lambda.TooManyRequestsException"
+                                      ],
+                                      "IntervalSeconds": 2,
+                                      "MaxAttempts": 4,
+                                      "BackoffRate": 2
+                                    }
+                                  ],
+                                  "End": true
+                                }
+                              }
+                            },
+                            {
+                              "StartAt": "Buckets",
+                              "States": {
+                                "Buckets": {
+                                  "Type": "Task",
+                                  "Comment": "S3 data plane (bucket tags and bucket policies).",
+                                  "Resource": "${InventoryFunctionArn}",
+                                  "Parameters": {
+                                    "step": "buckets",
+                                    "run.$": "$"
+                                  },
+                                  "ResultPath": null,
+                                  "Retry": [
+                                    {
+                                      "ErrorEquals": [
+                                        "Lambda.ServiceException",
+                                        "Lambda.AWSLambdaException",
+                                        "Lambda.SdkClientException",
+                                        "Lambda.TooManyRequestsException"
+                                      ],
+                                      "IntervalSeconds": 2,
+                                      "MaxAttempts": 4,
+                                      "BackoffRate": 2
+                                    }
+                                  ],
+                                  "End": true
+                                }
+                              }
+                            },
+                            {
+                              "StartAt": "Registry",
+                              "States": {
+                                "Registry": {
+                                  "Type": "Task",
+                                  "Comment": "AWS Agent Registry records of the account's registries (merged over the accounts at export).",
+                                  "Resource": "${InventoryFunctionArn}",
+                                  "Parameters": {
+                                    "step": "registry",
+                                    "run.$": "$"
+                                  },
+                                  "ResultPath": null,
+                                  "Retry": [
+                                    {
+                                      "ErrorEquals": [
+                                        "Lambda.ServiceException",
+                                        "Lambda.AWSLambdaException",
+                                        "Lambda.SdkClientException",
+                                        "Lambda.TooManyRequestsException"
+                                      ],
+                                      "IntervalSeconds": 2,
+                                      "MaxAttempts": 4,
+                                      "BackoffRate": 2
+                                    }
+                                  ],
+                                  "End": true
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "Roles": {
+              "Type": "Task",
+              "Comment": "Policy documents of every role, Lambda functions behind targets and their execution roles.",
+              "Resource": "${InventoryFunctionArn}",
+              "Parameters": {
+                "step": "roles",
+                "run.$": "$"
+              },
+              "ResultPath": null,
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.AWSLambdaException",
+                    "Lambda.SdkClientException",
+                    "Lambda.TooManyRequestsException"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 4,
+                  "BackoffRate": 2
+                }
+              ],
+              "Next": "RoleFindings"
+            },
+            "RoleFindings": {
+              "Type": "Parallel",
+              "ResultPath": null,
+              "Next": "Export",
+              "Branches": [
+                {
+                  "StartAt": "UnusedAccess",
+                  "States": {
+                    "UnusedAccess": {
+                      "Type": "Task",
+                      "Comment": "IAM Access Analyzer unused-access findings of the roles.",
+                      "Resource": "${InventoryFunctionArn}",
+                      "Parameters": {
+                        "step": "unused",
+                        "run.$": "$"
+                      },
+                      "ResultPath": null,
+                      "OutputPath": "$.runId",
+                      "Retry": [
+                        {
+                          "ErrorEquals": [
+                            "Lambda.ServiceException",
+                            "Lambda.AWSLambdaException",
+                            "Lambda.SdkClientException",
+                            "Lambda.TooManyRequestsException"
+                          ],
+                          "IntervalSeconds": 2,
+                          "MaxAttempts": 4,
+                          "BackoffRate": 2
+                        }
+                      ],
+                      "End": true
+                    }
+                  }
+                },
+                {
+                  "StartAt": "ExternalServices",
+                  "States": {
+                    "ExternalServices": {
+                      "Type": "Task",
+                      "Comment": "External services outside AgentCore Identity (an SNS topic that feeds Slack).",
+                      "Resource": "${InventoryFunctionArn}",
+                      "Parameters": {
+                        "step": "services",
+                        "run.$": "$"
+                      },
+                      "ResultPath": null,
+                      "OutputPath": "$.runId",
+                      "Retry": [
+                        {
+                          "ErrorEquals": [
+                            "Lambda.ServiceException",
+                            "Lambda.AWSLambdaException",
+                            "Lambda.SdkClientException",
+                            "Lambda.TooManyRequestsException"
+                          ],
+                          "IntervalSeconds": 2,
+                          "MaxAttempts": 4,
+                          "BackoffRate": 2
+                        }
+                      ],
+                      "End": true
+                    }
+                  }
+                }
+              ]
+            },
+            "Export": {
+              "Type": "Task",
+              "Comment": "Derive the edges and write the node and edge CSVs into the ARIA export bucket.",
+              "Resource": "${ExportFunctionArn}",
+              "Parameters": {
+                "step": "export",
+                "run.$": "$"
+              },
+              "ResultPath": "$.export",
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.AWSLambdaException",
+                    "Lambda.SdkClientException",
+                    "Lambda.TooManyRequestsException"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 4,
+                  "BackoffRate": 2
+                }
+              ],
+              "Next": "ShouldStartAriaExport"
+            },
+            "ShouldStartAriaExport": {
+              "Type": "Choice",
+              "Choices": [
+                {
+                  "And": [
+                    {
+                      "Variable": "$.export.written",
+                      "BooleanEquals": true
+                    },
+                    {
+                      "Variable": "$.export.triggerExport",
+                      "BooleanEquals": true
+                    }
+                  ],
+                  "Next": "StartAriaExport"
+                }
+              ],
+              "Default": "Done"
+            },
+            "StartAriaExport": {
+              "Type": "Task",
+              "Comment": "Start AriaExportGraphStateMachine (skipped while an ARIA export is already running).",
+              "Resource": "${ExportFunctionArn}",
+              "Parameters": {
+                "step": "start_aria_export",
+                "run.$": "$"
+              },
+              "ResultPath": "$.ariaExport",
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.AWSLambdaException",
+                    "Lambda.SdkClientException",
+                    "Lambda.TooManyRequestsException"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 4,
+                  "BackoffRate": 2
+                }
+              ],
+              "Next": "Done"
+            },
+            "Done": {
+              "Type": "Succeed"
+            }
+          }
+        }
+      Tags:
+        - { Key: aria, Value: agentcore-addon }
+
+  # ---- optional schedule: starts AidaStateMachine ----
+  CollectorScheduleRole:
+    Type: AWS::IAM::Role
+    Condition: HasSchedule
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: start-aida-state-machine
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref AidaStateMachine
+
+  CollectorSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: HasSchedule
+    Properties:
+      Name: aria-agentcore-identity-collector
+      FlexibleTimeWindow: { Mode: "OFF" }
+      ScheduleExpression: !Ref ScheduleExpression
+      Target:
+        Arn: !Ref AidaStateMachine
+        RoleArn: !GetAtt CollectorScheduleRole.Arn
+        Input: "{}"
+
+Outputs:
+  StateMachineArn:
+    Description: AidaStateMachine. Start an execution (manually or on schedule) to refresh agent identities in the graph.
+    Value: !Ref AidaStateMachine
+  CollectorFunctionName:
+    Description: Inventory function (the inventory steps of AidaStateMachine).
+    Value: !Ref CollectorFunction
+  ExportFunctionName:
+    Description: Export function (the CSV export and ARIA export steps of AidaStateMachine).
+    Value: !Ref ExportFunction
+  CollectorRoleArn:
+    Description: >-
+      Execution role of the inventory function, under the IAM path /aria-agentcore/, which the read-only roles
+      of the other accounts (cross-account-read-role.yaml) trust. The detector's DetectorRole has the path too, but
+      no permission to assume them: it reads the other accounts from the inventory tables.
+    Value: !GetAtt CollectorRole.Arn

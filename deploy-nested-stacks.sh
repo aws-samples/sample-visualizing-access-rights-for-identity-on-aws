@@ -4,6 +4,7 @@
 # This script uploads templates to S3 and deploys the main stack
 
 set -e
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Configuration
 STACK_NAME="aria-gv-setup"
@@ -16,6 +17,12 @@ PUBLIC_IP="0.0.0.0/0"
 DEPLOY_MCP_SERVER="false"
 MCP_CONTAINER_IMAGE_URI=""
 MCP_AGENT_RUNTIME_NAME="aria_gv_mcp"
+
+# AiDA add-on (optional). AiDA adds Amazon Bedrock AgentCore agent identities to the graph. When
+# enabled, aida-addon/deploy.sh deploys it as its own stack once the ARIA-gv stack is up. Its
+# settings live in its own file (aida-addon/deploy-config.yaml by default).
+DEPLOY_AIDA_ADDON="false"
+AIDA_ADDON_CONFIG_FILE=""
 
 # Data Collection Scheduling Configuration
 ENABLE_DATA_COLLECTION_SCHEDULING="false"
@@ -48,7 +55,7 @@ ACCESS_ANALYZER_POLLER_REQUESTS_PER_SECOND="0.5"
 ACCESS_ANALYZER_DISPATCHER_ROLE_NAME="AriaAccessAnalyzerDispatcherRole"
 ACCESS_ANALYZER_WORKER_ROLE_NAME="AriaAccessAnalyzerWorkerRole"
 UNUSED_ROLE_WORKER_REQUESTS_PER_SECOND="0.5"
-UNUSED_ROLE_WORKER_BATCH_SIZE="10"
+UNUSED_ROLE_WORKER_BATCH_SIZE="4"
 UNUSED_ROLE_QUEUE_VISIBILITY_TIMEOUT_SECONDS="600"
 UNUSED_ROLE_QUEUE_MAX_RECEIVE_COUNT="5"
 UNUSED_ROLE_DISPATCHER_LEASE_SECONDS="900"
@@ -67,6 +74,15 @@ ROLE_FILTER_EXCLUDE_ROLE_NAME_PATTERNS="[]"
 # silent. When DEBUG_LOG_FILE is set that output is also appended to the file.
 DEBUG="false"
 DEBUG_LOG_FILE=""
+
+# Python environment. The config file is read with python3 and PyYAML, and the optional AiDA add-on
+# needs python3 3.10+ with pip. With CREATE_PYTHON_ENV "true" (the default) the script sets up a
+# virtual environment with PyYAML in PYTHON_ENV_DIR and uses it for the whole run. This can only be
+# set on the command line (--create-python-env), because the config file needs PyYAML to be read.
+CREATE_PYTHON_ENV="true"
+PYTHON_ENV_DIR="$HOME/.venvs/aria"
+# PyYAML 6.0.4 needs Python 3.10+; 6.0.3 is the last release for older Pythons (such as Apple's 3.9).
+PYYAML_REQUIREMENTS=("pyyaml==6.0.4; python_version >= '3.10'" "pyyaml==6.0.3; python_version < '3.10'")
 
 # Colors for output
 RED='\033[0;31m'
@@ -116,6 +132,55 @@ run_cmd() {
     "$@" > /dev/null 2>&1
 }
 
+# Set up the Python environment in PYTHON_ENV_DIR and put it first on PATH, so the YAML reader, the
+# stack parameter builder and aida-addon/deploy.sh all use its python3. An existing environment is
+# reused. One whose python3 no longer runs (for example after a Homebrew Python upgrade) is
+# recreated. PyYAML is installed from PyPI as wheels only, at a pinned version.
+setup_python_env() {
+    local env_python="$PYTHON_ENV_DIR/bin/python3"
+
+    if [[ -e "$PYTHON_ENV_DIR" && ! -f "$PYTHON_ENV_DIR/pyvenv.cfg" ]]; then
+        echo_error "$PYTHON_ENV_DIR exists but isn't a Python virtual environment, so it was left alone."
+        echo_error "Move it out of the way, or pass --create-python-env false and provide python3 with PyYAML yourself."
+        exit 1
+    fi
+
+    if [[ -f "$PYTHON_ENV_DIR/pyvenv.cfg" ]] && ! "$env_python" -c 'import sys' >/dev/null 2>&1; then
+        echo_warn "The Python environment in $PYTHON_ENV_DIR no longer works (its python3 doesn't run); recreating it"
+        if ! python3 -m venv --clear "$PYTHON_ENV_DIR"; then
+            echo_error "Could not recreate the Python environment in $PYTHON_ENV_DIR (see the messages above)"
+            exit 1
+        fi
+    elif [[ ! -e "$PYTHON_ENV_DIR" ]]; then
+        if ! command -v python3 >/dev/null 2>&1; then
+            echo_error "python3 is needed to create the Python environment. Install Python 3.10 or newer (for example: brew install python),"
+            echo_error "or pass --create-python-env false and provide python3 with PyYAML yourself."
+            exit 1
+        fi
+        echo_info "Creating a Python environment in $PYTHON_ENV_DIR with $(python3 --version 2>&1)"
+        mkdir -p "$(dirname "$PYTHON_ENV_DIR")"
+        if ! python3 -m venv "$PYTHON_ENV_DIR"; then
+            echo_error "Could not create the Python environment in $PYTHON_ENV_DIR (see the messages above)"
+            exit 1
+        fi
+    fi
+
+    if ! "$env_python" -c 'import yaml' >/dev/null 2>&1; then
+        echo_info "Installing PyYAML into $PYTHON_ENV_DIR from PyPI"
+        if ! "$env_python" -m pip install --quiet --disable-pip-version-check --only-binary=:all: \
+            "${PYYAML_REQUIREMENTS[@]}"; then
+            echo_error "Could not install PyYAML into $PYTHON_ENV_DIR (see the messages above). It needs access to PyPI."
+            echo_error "Or pass --create-python-env false and provide python3 with PyYAML yourself."
+            exit 1
+        fi
+    fi
+
+    export VIRTUAL_ENV="$PYTHON_ENV_DIR"
+    export PATH="$PYTHON_ENV_DIR/bin:$PATH"
+    unset PYTHONHOME
+    echo_info "Using the Python environment in $PYTHON_ENV_DIR ($("$env_python" -c 'import sys, yaml; print("Python", sys.version.split()[0] + ",", "PyYAML", yaml.__version__)'))"
+}
+
 # Function to parse the YAML config file into shell variable assignments.
 # Emits `YAML_KEY=value` lines (one per recognized setting) that the caller
 # evaluates with `eval "$(parse_yaml_config "$CONFIG_FILE")"`. Missing keys
@@ -130,10 +195,20 @@ import sys
 import shlex
 import json
 
+
+def fail(message):
+    # The shell only displays this line (it's never evaluated), so it isn't quoted. Whitespace,
+    # including the newlines in PyYAML's messages, is collapsed so the whole message shows.
+    print("YAML_PARSE_ERROR=" + " ".join(str(message).split()))
+    sys.exit(1)
+
+
 try:
     import yaml
 except ImportError:
-    print("YAML_PARSE_ERROR=PyYAML is required to read --config-file; install it with: pip3 install pyyaml")
+    fail(f"PyYAML isn't installed for {sys.executable}. Re-run without --create-python-env false so the "
+         "script sets up its own Python environment, or install PyYAML for that python3 (in a virtual "
+         "environment if it's Homebrew's Python)")
     sys.exit(1)
 
 path = sys.argv[1]
@@ -141,15 +216,12 @@ try:
     with open(path, "r") as fh:
         config = yaml.safe_load(fh) or {}
 except yaml.YAMLError as e:
-    print(f"YAML_PARSE_ERROR={shlex.quote(str(e))}")
-    sys.exit(1)
+    fail(e)
 except Exception as e:
-    print(f"YAML_PARSE_ERROR={shlex.quote(str(e))}")
-    sys.exit(1)
+    fail(e)
 
 if not isinstance(config, dict):
-    print("YAML_PARSE_ERROR=top-level YAML content must be a mapping of settings")
-    sys.exit(1)
+    fail("top-level YAML content must be a mapping of settings")
 
 def emit(var_name, value):
     if value is None:
@@ -164,23 +236,19 @@ def emit_json_array(var_name, value):
     if not isinstance(value, list) or any(
         not isinstance(entry, str) or not entry for entry in value
     ):
-        print(
-            "YAML_PARSE_ERROR="
-            + shlex.quote(f"{var_name} must be a YAML list of non-empty strings")
-        )
-        sys.exit(1)
+        fail(f"{var_name} must be a YAML list of non-empty strings")
     print(f"{var_name}={shlex.quote(json.dumps(value))}")
 
 
 mcp = config.get("mcpServer", {}) or {}
+aida = config.get("aidaAddon", {}) or {}
 dcs = config.get("dataCollectionScheduling", {}) or {}
 ges = config.get("graphExportScheduling", {}) or {}
 aas = config.get("accessAnalyzerScheduling", {}) or {}
 aap = config.get("accessAnalyzerPoller", {}) or {}
 role_filters = config.get("roleFiltering", {}) or {}
 if not isinstance(role_filters, dict):
-    print("YAML_PARSE_ERROR=roleFiltering must be a mapping")
-    sys.exit(1)
+    fail("roleFiltering must be a mapping")
 
 emit("YAML_STACK_NAME", config.get("stackName"))
 emit("YAML_TEMPLATES_BUCKET", config.get("templatesBucket"))
@@ -191,6 +259,8 @@ emit("YAML_PUBLIC_IP", config.get("publicIp"))
 emit("YAML_DEPLOY_MCP_SERVER", mcp.get("deploy"))
 emit("YAML_MCP_CONTAINER_IMAGE_URI", mcp.get("containerImageUri"))
 emit("YAML_MCP_AGENT_RUNTIME_NAME", mcp.get("agentRuntimeName"))
+emit("YAML_DEPLOY_AIDA_ADDON", aida.get("deploy"))
+emit("YAML_AIDA_ADDON_CONFIG_FILE", aida.get("configFile"))
 emit("YAML_ENABLE_DATA_COLLECTION_SCHEDULING", dcs.get("enabled"))
 emit("YAML_DATA_COLLECTION_SCHEDULE_EXPRESSION", dcs.get("scheduleExpression"))
 emit("YAML_DATA_COLLECTION_SCHEDULE_DESCRIPTION", dcs.get("scheduleDescription"))
@@ -285,11 +355,9 @@ validate_template() {
 
 # Function to validate scheduling parameters
 validate_scheduling_parameters() {
-    # Require the unused access analyzer ARN when a config file was supplied.
-    # A deployment configuration file must explicitly
-    # specify accessAnalyzerPoller.unusedAccessAnalyzerArn (or the operator
-    # must override it with --unused-access-analyzer-arn); flags-only
-    # invocations (no --config-file) are unaffected.
+    # Require the unused access analyzer ARN. The config file must set
+    # accessAnalyzerPoller.unusedAccessAnalyzerArn, or the operator must pass
+    # --unused-access-analyzer-arn.
     if [[ -n "$CONFIG_FILE" && -z "$UNUSED_ACCESS_ANALYZER_ARN" ]]; then
         echo_error "The unused access analyzer ARN must be specified via the 'accessAnalyzerPoller.unusedAccessAnalyzerArn' YAML key in the config file or the '--unused-access-analyzer-arn' flag."
         exit 1
@@ -392,6 +460,93 @@ validate_scheduling_parameters() {
     fi
 }
 
+# Check the optional AiDA add-on settings before anything is deployed, so a mistake shows up now
+# rather than after the ARIA-gv stack has finished. aida-addon/deploy.sh makes the same tool checks,
+# but it only runs once the ARIA-gv stack is up.
+validate_aida_addon_parameters() {
+    if [[ "$DEPLOY_AIDA_ADDON" != "true" && "$DEPLOY_AIDA_ADDON" != "false" ]]; then
+        echo_error "Invalid value for --deploy-aida-addon: $DEPLOY_AIDA_ADDON (must be 'true' or 'false')"
+        exit 1
+    fi
+    if [[ "$DEPLOY_AIDA_ADDON" != "true" ]]; then
+        return 0
+    fi
+
+    if [[ "$DEPLOY_NEPTUNE" != "true" ]]; then
+        echo_error "--deploy-aida-addon true requires --deploy-neptune true (the add-on loads agent identities into the Neptune graph through AriaExportGraphStateMachine)"
+        echo_error "To run the add-on without the graph, deploy it on its own with aida-addon/deploy.sh and aria.triggerExport: false"
+        exit 1
+    fi
+    AIDA_ADDON_SCRIPT="$SCRIPT_DIR/aida-addon/deploy.sh"
+    if [[ ! -f "$AIDA_ADDON_SCRIPT" ]]; then
+        echo_error "The AiDA add-on deploy script is missing: $AIDA_ADDON_SCRIPT (run this from a full checkout)"
+        exit 1
+    fi
+    if [[ -n "$AIDA_ADDON_CONFIG_FILE" && ( ! -f "$AIDA_ADDON_CONFIG_FILE" || ! -r "$AIDA_ADDON_CONFIG_FILE" ) ]]; then
+        echo_error "AiDA add-on config file not found or not readable: $AIDA_ADDON_CONFIG_FILE"
+        exit 1
+    fi
+    if ! command -v zip >/dev/null 2>&1; then
+        echo_error "The AiDA add-on needs 'zip' to package its Lambda functions"
+        exit 1
+    fi
+    if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' >/dev/null 2>&1 \
+        || ! python3 -m pip --version >/dev/null 2>&1; then
+        echo_error "The AiDA add-on needs python3 3.10 or newer with pip (it bundles a pinned AWS SDK into its Lambda packages)"
+        exit 1
+    fi
+
+    # Read the add-on's settings file with the add-on's own reader, so a typo in it stops the run
+    # before the ARIA-gv stack is touched. Without a file the add-on uses its defaults.
+    local settings_file="$AIDA_ADDON_CONFIG_FILE"
+    if [[ -z "$settings_file" && -f "$SCRIPT_DIR/aida-addon/deploy-config.yaml" ]]; then
+        settings_file="$SCRIPT_DIR/aida-addon/deploy-config.yaml"
+    fi
+    if [[ -n "$settings_file" ]]; then
+        local check ERROR=""
+        check=$(PYTHONDONTWRITEBYTECODE=1 python3 "$SCRIPT_DIR/aida-addon/agentcore-identity-addon/deploy_config.py" \
+            --schema observer "$settings_file" 2>&1) || true
+        if grep -q '^ERROR=' <<< "$check"; then
+            eval "$(grep '^ERROR=' <<< "$check")"
+            echo_error "Invalid AiDA add-on settings in $settings_file: $ERROR"
+            exit 1
+        fi
+    fi
+    echo_info "AiDA add-on parameters validated successfully"
+}
+
+# Deploy the optional AiDA add-on with its own script, as a separate stack next to ARIA-gv. It has
+# to be in the same account and region as ARIA-gv, so it gets the same credentials (aws.profile is
+# cleared) and the region the ARIA-gv stack was actually created in (read from the stack ARN).
+deploy_aida_addon() {
+    local stack_id aria_region
+    stack_id=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" --query 'Stacks[0].StackId' --output text)
+    aria_region=$(cut -d: -f4 <<< "$stack_id")
+    if [[ -z "$aria_region" ]]; then
+        echo_error "Could not read the region of stack $STACK_NAME, so the AiDA add-on was not deployed"
+        exit 1
+    fi
+
+    local -a addon_args=(--set "aws.profile=" --set "aws.region=$aria_region")
+    if [[ -n "$AIDA_ADDON_CONFIG_FILE" ]]; then
+        addon_args+=(--config-file "$AIDA_ADDON_CONFIG_FILE")
+    fi
+    if [[ -n "$DEBUG_LOG_FILE" ]]; then
+        addon_args+=(--debug-log-file "$DEBUG_LOG_FILE")
+    elif [[ "$DEBUG" == "true" ]]; then
+        addon_args+=(--debug)
+    fi
+
+    echo ""
+    echo_info "Deploying the AiDA add-on in $aria_region with aida-addon/deploy.sh..."
+    if ! bash "$AIDA_ADDON_SCRIPT" "${addon_args[@]}"; then
+        echo_error "The ARIA-gv stack is deployed, but the AiDA add-on deployment failed (see the messages above)."
+        echo_error "Fix the problem and re-run this script, or run aida-addon/deploy.sh on its own."
+        exit 1
+    fi
+    echo_info "AiDA add-on deployed"
+}
+
 # Function to deploy CloudFormation stack
 deploy_stack() {
     echo_info "Deploying CloudFormation stack: $STACK_NAME"
@@ -474,12 +629,24 @@ params = [
 print(json.dumps(params))
 ')
 
-    # Deploy the stack
-    run_cmd aws cloudformation "$OPERATION" \
+    # Deploy the stack. An update with no changes isn't treated as a failure, so a re-run that
+    # only adds the optional AiDA add-on still gets to that step.
+    local deploy_output deploy_status=0
+    echo_debug "Running: aws cloudformation $OPERATION --stack-name $STACK_NAME ..."
+    deploy_output=$(aws cloudformation "$OPERATION" \
         --stack-name "$STACK_NAME" \
         --template-body file://templates/main-stack.yaml \
         --parameters "$parameters_json" \
-        --capabilities CAPABILITY_IAM
+        --capabilities CAPABILITY_NAMED_IAM 2>&1) || deploy_status=$?
+    echo_debug "$deploy_output"
+    if (( deploy_status != 0 )); then
+        if [[ "$OPERATION" == "update-stack" && "$deploy_output" == *"No updates are to be performed"* ]]; then
+            echo_info "Stack $STACK_NAME is already up to date"
+            return 0
+        fi
+        echo_error "aws cloudformation $OPERATION failed: $deploy_output"
+        exit 1
+    fi
     
     echo_info "Stack deployment initiated. Waiting for completion..."
     
@@ -584,6 +751,67 @@ show_scheduling_summary() {
     echo ""
 }
 
+# Require the config file before anything else runs, including the AWS calls below. Look for
+# --config-file/-c without consuming "$@": the flag-parsing loop further down still needs to see
+# every argument, and treats this flag as a no-op there. The first one given wins. --help still
+# works without a config file.
+CONFIG_FILE=""
+config_file_given="false"
+help_requested="false"
+config_scan_args=("$@")
+for ((config_scan_i = 0; config_scan_i < ${#config_scan_args[@]}; config_scan_i++)); do
+    case "${config_scan_args[$config_scan_i]}" in
+        --config-file=*)
+            if [[ "$config_file_given" == "false" ]]; then
+                CONFIG_FILE="${config_scan_args[$config_scan_i]#--config-file=}"
+                config_file_given="true"
+            fi
+            ;;
+        --config-file|-c)
+            if [[ "$config_file_given" == "false" ]]; then
+                CONFIG_FILE="${config_scan_args[$((config_scan_i + 1))]:-}"
+                config_file_given="true"
+            fi
+            ;;
+        --create-python-env)
+            CREATE_PYTHON_ENV="${config_scan_args[$((config_scan_i + 1))]:-}"
+            ;;
+        --help)
+            help_requested="true"
+            ;;
+    esac
+done
+if [[ "$help_requested" == "true" ]]; then
+    # Print the help without reading the config file, so it works without PyYAML.
+    CONFIG_FILE=""
+else
+    if [[ "$config_file_given" == "false" ]]; then
+        echo_error "No config file given. Pass your deployment settings with -c (or --config-file), for example:"
+        echo_error "  $0 -c config.yaml"
+        echo_error "If you don't have one yet, start from the sample: cp sample-config.yaml config.yaml"
+        exit 1
+    fi
+    if [[ -z "$CONFIG_FILE" ]]; then
+        echo_error "-c / --config-file needs a path, for example: -c config.yaml"
+        exit 1
+    fi
+    if [[ ! -f "$CONFIG_FILE" || ! -r "$CONFIG_FILE" ]]; then
+        echo_error "Config file not found or not readable: $CONFIG_FILE"
+        exit 1
+    fi
+fi
+unset config_scan_args config_scan_i config_file_given
+
+# Set up the Python environment the config file is read with (see setup_python_env), unless the
+# caller provides their own python3 with PyYAML.
+if [[ "$CREATE_PYTHON_ENV" != "true" && "$CREATE_PYTHON_ENV" != "false" ]]; then
+    echo_error "Invalid value for --create-python-env: $CREATE_PYTHON_ENV (must be 'true' or 'false')"
+    exit 1
+fi
+if [[ "$help_requested" == "false" && "$CREATE_PYTHON_ENV" == "true" ]]; then
+    setup_python_env
+fi
+
 # Generate unique templates bucket name
 ACCOUNTID=$(aws sts get-caller-identity --output json | grep Account | awk -F ': "' '{print$2}' | sed 's/\".*//')
 ACCOUNTIDSHORT=$(echo "$ACCOUNTID" | cut -c 9-12)
@@ -632,6 +860,11 @@ main() {
         echo_info "  MCP Container Image: $MCP_CONTAINER_IMAGE_URI"
         echo_info "  MCP Runtime Name: $MCP_AGENT_RUNTIME_NAME"
     fi
+    echo_info "Deploy AiDA add-on: $DEPLOY_AIDA_ADDON"
+    if [[ "$DEPLOY_AIDA_ADDON" == "true" ]]; then
+        echo_info "  AiDA settings file: ${AIDA_ADDON_CONFIG_FILE:-aida-addon/deploy-config.yaml if it exists, otherwise the add-on defaults}"
+        echo_info "  AiDA collector schedule: set by collector.schedule in that file (default rate(6 hours))"
+    fi
     echo ""
     echo_info "Data Collection and Export Scheduling Configuration:"
     echo_info "  Enable Data Collection and Export Scheduling: $ENABLE_DATA_COLLECTION_SCHEDULING"
@@ -654,6 +887,9 @@ main() {
     
     # Validate scheduling parameters
     validate_scheduling_parameters
+
+    # Validate the optional AiDA add-on settings before anything is deployed
+    validate_aida_addon_parameters
     
     # Check if templates bucket exists, create if not
     if ! check_bucket "$TEMPLATES_BUCKET"; then
@@ -671,46 +907,37 @@ main() {
     
     # Show outputs
     show_outputs
+
+    # Deploy the optional AiDA add-on next to the ARIA-gv stack
+    if [[ "$DEPLOY_AIDA_ADDON" == "true" ]]; then
+        deploy_aida_addon
+    fi
     
     echo_info "Deployment completed successfully!"
 }
 
-# Pre-scan for --config-file/-c so YAML values load before the flag-parsing
-# loop below applies CLI overrides on top of them. This
-# scan does not consume "$@" - the flag-parsing loop still needs to see
-# every original argument, including this flag itself (handled there as a
-# no-op, since it has already been applied here).
-CONFIG_FILE=""
-config_scan_args=("$@")
-for ((config_scan_i = 0; config_scan_i < ${#config_scan_args[@]}; config_scan_i++)); do
-    case "${config_scan_args[$config_scan_i]}" in
-        --config-file=*)
-            CONFIG_FILE="${config_scan_args[$config_scan_i]#--config-file=}"
-            break
-            ;;
-        --config-file|-c)
-            CONFIG_FILE="${config_scan_args[$((config_scan_i + 1))]}"
-            break
-            ;;
-    esac
-done
-unset config_scan_args config_scan_i
-
+# Load the config file found and checked at the top of the script, so the flag-parsing loop below
+# can apply CLI overrides on top of it. CONFIG_FILE is only empty for --help.
 if [[ -n "$CONFIG_FILE" ]]; then
-    if [[ ! -f "$CONFIG_FILE" || ! -r "$CONFIG_FILE" ]]; then
-        echo_error "Config file not found or not readable: $CONFIG_FILE"
-        exit 1
-    fi
-
-    # Guard against `set -e` treating a non-zero parse_yaml_config exit
-    # (e.g. the missing-PyYAML or YAML-syntax-error cases) as a reason to
-    # abort the whole script before we get a chance to inspect the emitted
-    # YAML_PARSE_ERROR= line and print a proper message.
-    YAML_OUTPUT=$(parse_yaml_config "$CONFIG_FILE") || true
+    # Stop on anything other than a clean read: a problem the reader reports (YAML_PARSE_ERROR=),
+    # a non-zero exit (python3 missing, or the reader crashing), or no settings at all. Otherwise
+    # the run would carry on with the built-in defaults as if the file said nothing.
+    # `|| yaml_status=$?` keeps `set -e` from exiting before the message is printed.
+    yaml_status=0
+    YAML_OUTPUT=$(parse_yaml_config "$CONFIG_FILE") || yaml_status=$?
 
     if echo "$YAML_OUTPUT" | grep -q '^YAML_PARSE_ERROR='; then
         PARSE_ERROR=$(echo "$YAML_OUTPUT" | sed -n 's/^YAML_PARSE_ERROR=//p')
         echo_error "Invalid YAML in config file $CONFIG_FILE: $PARSE_ERROR"
+        exit 1
+    fi
+    if (( yaml_status != 0 )); then
+        echo_error "Could not read config file $CONFIG_FILE: the YAML reader (python3) failed with exit status $yaml_status (see any messages above)."
+        echo_error "Check that python3 runs and has PyYAML (--create-python-env true, the default, sets this up), and that the settings match sample-config.yaml."
+        exit 1
+    fi
+    if ! grep -q '^YAML_[A-Z0-9_]*=' <<< "$YAML_OUTPUT"; then
+        echo_error "Config file $CONFIG_FILE has no settings this script recognises. Start from sample-config.yaml."
         exit 1
     fi
 
@@ -730,6 +957,8 @@ if [[ -n "$CONFIG_FILE" ]]; then
     [[ -n "${YAML_DEPLOY_MCP_SERVER:-}" ]] && DEPLOY_MCP_SERVER="$YAML_DEPLOY_MCP_SERVER"
     [[ -n "${YAML_MCP_CONTAINER_IMAGE_URI:-}" ]] && MCP_CONTAINER_IMAGE_URI="$YAML_MCP_CONTAINER_IMAGE_URI"
     [[ -n "${YAML_MCP_AGENT_RUNTIME_NAME:-}" ]] && MCP_AGENT_RUNTIME_NAME="$YAML_MCP_AGENT_RUNTIME_NAME"
+    [[ -n "${YAML_DEPLOY_AIDA_ADDON:-}" ]] && DEPLOY_AIDA_ADDON="$YAML_DEPLOY_AIDA_ADDON"
+    [[ -n "${YAML_AIDA_ADDON_CONFIG_FILE:-}" ]] && AIDA_ADDON_CONFIG_FILE="$YAML_AIDA_ADDON_CONFIG_FILE"
     [[ -n "${YAML_ENABLE_DATA_COLLECTION_SCHEDULING:-}" ]] && ENABLE_DATA_COLLECTION_SCHEDULING="$YAML_ENABLE_DATA_COLLECTION_SCHEDULING"
     [[ -n "${YAML_DATA_COLLECTION_SCHEDULE_EXPRESSION:-}" ]] && DATA_COLLECTION_SCHEDULE_EXPRESSION="$YAML_DATA_COLLECTION_SCHEDULE_EXPRESSION"
     [[ -n "${YAML_DATA_COLLECTION_SCHEDULE_DESCRIPTION:-}" ]] && DATA_COLLECTION_SCHEDULE_DESCRIPTION="$YAML_DATA_COLLECTION_SCHEDULE_DESCRIPTION"
@@ -778,6 +1007,10 @@ while [[ $# -gt 0 ]]; do
             # Already applied during the pre-scan pass above; consume the
             # flag and its value here only so the loop does not reject it
             # as an unknown option.
+            shift 2
+            ;;
+        --create-python-env)
+            # Already applied before the config file was read; consume it here.
             shift 2
             ;;
         --stack-name)
@@ -868,6 +1101,14 @@ while [[ $# -gt 0 ]]; do
             MCP_AGENT_RUNTIME_NAME="$2"
             shift 2
             ;;
+        --deploy-aida-addon)
+            DEPLOY_AIDA_ADDON="$2"
+            shift 2
+            ;;
+        --aida-addon-config-file)
+            AIDA_ADDON_CONFIG_FILE="$2"
+            shift 2
+            ;;
         --internal-access-analyzer-arn)
             INTERNAL_ACCESS_ANALYZER_ARN="$2"
             shift 2
@@ -937,9 +1178,10 @@ while [[ $# -gt 0 ]]; do
             echo "Usage: $0 [OPTIONS]"
             echo ""
             echo "Configuration File Options:"
-            echo "  --config-file PATH, -c PATH       Path to a YAML deployment configuration file (see"
-            echo "                                    README/design for schema). CLI flags override values"
-            echo "                                    from this file."
+            echo "  --config-file PATH, -c PATH       Required. Path to a YAML deployment configuration file"
+            echo "                                    (start from sample-config.yaml). The script stops if it's"
+            echo "                                    missing or can't be read. CLI flags override values from"
+            echo "                                    this file."
             echo ""
             echo "Basic Options:"
             echo "  --stack-name STACK_NAME           CloudFormation stack name (default: aria-gv-setup)"
@@ -1001,6 +1243,16 @@ while [[ $# -gt 0 ]]; do
             echo "                                    Build it first: cd mcp-server && ./build-and-push.sh"
             echo "  --mcp-agent-runtime-name NAME     AgentCore Runtime name (default: aria_gv_mcp)"
             echo ""
+            echo "AiDA Add-on Options (optional AgentCore agent identities):"
+            echo "  --deploy-aida-addon true|false    After the ARIA-gv stack, also deploy the AiDA add-on with"
+            echo "                                    aida-addon/deploy.sh (default: false). Requires"
+            echo "                                    --deploy-neptune true, python3 3.10+ with pip, and zip."
+            echo "  --aida-addon-config-file PATH     The add-on's own settings file (default:"
+            echo "                                    aida-addon/deploy-config.yaml if it exists, otherwise the"
+            echo "                                    add-on's defaults). See aida-addon/sample-deploy-config.yaml."
+            echo "                                    The add-on always uses the same credentials and region as"
+            echo "                                    the ARIA-gv stack."
+            echo ""
             echo "Access Analyzer Poller Options:"
             echo "  --internal-access-analyzer-arn ARN"
             echo "                                    ARN of the ORGANIZATION_INTERNAL_ACCESS analyzer in the"
@@ -1031,17 +1283,26 @@ while [[ $# -gt 0 ]]; do
             echo "                                    Cross-account get-only role for the unused-role worker"
             echo "                                    (default: AriaAccessAnalyzerWorkerRole)."
             echo "  --unused-role-worker-requests-per-second N"
-            echo "                                    Strict global RPS limit for queued unused IAM-role details"
+            echo "                                    Strict global RPS limit for queued unused-access role details"
             echo "                                    (default: 0.5). The worker has one concurrent execution."
             echo "  --unused-role-worker-batch-size N"
             echo "                                    SQS messages per unused-role worker invocation, 1-10"
-            echo "                                    (default: 10)."
+            echo "                                    (default: 4). Batch size x pages per finding must fit"
+            echo "                                    the 120-second worker timeout."
             echo "  --unused-role-queue-visibility-timeout-seconds N"
             echo "                                    Work-message visibility timeout in seconds (default: 600)."
             echo "  --unused-role-queue-max-receive-count N"
             echo "                                    Receives before failed work moves to the DLQ (default: 5)."
             echo "  --unused-role-dispatcher-lease-seconds N"
             echo "                                    Prevent overlapping unused-role dispatch runs (default: 900)."
+            echo ""
+            echo "Python Environment Options:"
+            echo "  --create-python-env true|false    Set up a Python virtual environment with PyYAML in"
+            echo "                                    ~/.venvs/aria and use it for the run (default: true)."
+            echo "                                    It's reused on later runs, and needs access to PyPI the"
+            echo "                                    first time. Pass false to use the python3 on your PATH,"
+            echo "                                    which must have PyYAML. Command line only, because the"
+            echo "                                    config file is read with PyYAML."
             echo ""
             echo "Other Options:"
             echo "  --debug                           Write verbose debug output, including the full AWS CLI"
@@ -1052,21 +1313,24 @@ while [[ $# -gt 0 ]]; do
             echo ""
             echo "Examples:"
             echo "  # Deploy from a YAML config file, overriding just the region"
-            echo "  $0 --config-file aria-deploy-config.yaml --region us-west-2"
+            echo "  $0 -c config.yaml --region us-west-2"
+            echo ""
+            echo "  # Deploy ARIA-gv, then the optional AiDA add-on"
+            echo "  $0 -c config.yaml --deploy-aida-addon true"
             echo ""
             echo "  # Deploy with daily scheduling preset"
-            echo "  $0 --scheduling-preset daily-collection-and-export"
+            echo "  $0 -c config.yaml --scheduling-preset daily-collection-and-export"
             echo ""
             echo "  # Deploy with business hours preset"
-            echo "  $0 --scheduling-preset business-hours"
+            echo "  $0 -c config.yaml --scheduling-preset business-hours"
             echo ""
             echo "  # Deploy with custom data collection scheduling"
-            echo "  $0 --enable-data-collection-scheduling true \\"
+            echo "  $0 -c config.yaml --enable-data-collection-scheduling true \\"
             echo "     --data-collection-schedule-expression 'rate(4 hours)' \\"
             echo "     --enable-graph-export-scheduling false"
             echo ""
             echo "  # Deploy with custom business hours scheduling"
-            echo "  $0 --enable-data-collection-scheduling true \\"
+            echo "  $0 -c config.yaml --enable-data-collection-scheduling true \\"
             echo "     --data-collection-schedule-expression 'cron(0 9 ? * MON-FRI *)' \\"
             echo "     --data-collection-schedule-timezone 'America/New_York' \\"
             echo "     --enable-graph-export-scheduling true \\"

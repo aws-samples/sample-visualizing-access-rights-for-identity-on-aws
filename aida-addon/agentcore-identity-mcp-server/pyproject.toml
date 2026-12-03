@@ -1,0 +1,25 @@
+[project]
+name = "agentcore-aria-gv-mcp"
+version = "0.1.0"
+description = "MCP server for querying the ARIA-gv (Access Rights for Identity on AWS) Neptune Analytics identity access graph, extended with Amazon Bedrock AgentCore agent identity queries."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT-0" }
+# Exact pins. The image installs the hash-locked requirements.txt compiled from these, so
+# regenerate it (the command is in its header) whenever you change a pin here.
+dependencies = [
+    "mcp==2.3.0",
+    "boto3==1.43.124",
+    "botocore==1.43.124",
+]
+[project.optional-dependencies]
+test = [
+    "pytest==8.4.2",
+]
+[project.scripts]
+agentcore-aria-gv-mcp-http = "agentcore_aria_mcp_server.server:main_http"
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+[tool.hatch.build.targets.wheel]
+packages = ["agentcore_aria_mcp_server"]

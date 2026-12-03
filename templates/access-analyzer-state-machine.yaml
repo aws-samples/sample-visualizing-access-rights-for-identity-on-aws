@@ -46,9 +46,10 @@ Resources:
         StartAt: Run Access Analyzer Polling
         States:
           # Internal and external findings preserve their existing bounded
-          # poll/retry loops. The unused IAM-role dispatcher starts in a
-          # separate branch immediately, so an internal/external backlog
-          # cannot delay unused-role queueing.
+          # poll/retry loops. The unused-access dispatcher (UnusedIAMRole and
+          # UnusedPermission findings on IAM roles) starts in a separate
+          # branch immediately, so an internal/external backlog cannot delay
+          # unused-access queueing.
           Run Access Analyzer Polling:
             Type: Parallel
             Branches:
@@ -113,9 +114,9 @@ Resources:
                   Internal and External Polling Complete:
                     Type: Pass
                     End: true
-              - StartAt: Dispatch Unused IAM Role Findings
+              - StartAt: Dispatch Unused IAM Role and Permission Findings
                 States:
-                  Dispatch Unused IAM Role Findings:
+                  Dispatch Unused IAM Role and Permission Findings:
                     Type: Task
                     Resource: arn:aws:states:::lambda:invoke
                     Output: "{% $states.result.Payload %}"

@@ -570,11 +570,14 @@ def principal_access_summary(
 
 
 def unused_access(limit: int) -> tuple[str, dict[str, Any]]:
-    """Roles with IAM Access Analyzer unused-access findings, worst first.
+    """Roles with IAM Access Analyzer unused-access findings, most unused actions first.
 
     Attributes each flagged role to the principals that hold it by BOTH routes:
     permission-set holders (permissionset_users/groups) and direct-role holders
-    (direct_role_users/groups). `role_source` shows provenance.
+    (direct_role_users/groups). `role_source` shows provenance. `finding_type`
+    is UnusedIAMRole (whole role unused, counts 0) or UnusedPermission. The
+    unused action list is left out to keep the result small; read
+    f.unusedactions with execute_cypher for one role.
     """
     params = {"limit": limit}
     query = (
@@ -585,9 +588,12 @@ def unused_access(limit: int) -> tuple[str, dict[str, Any]]:
         "OPTIONAL MATCH (du:UserName)-[:ASSIGNED_ROLE]->(role)\n"
         "OPTIONAL MATCH (dg:GroupName)-[:ASSIGNED_ROLE]->(role)\n"
         "RETURN role.rolename AS iam_role, role.accountid AS account,\n"
-        "       role.source AS role_source,\n"
+        "       role.source AS role_source, f.findingtype AS finding_type,\n"
         "       f.numberofunusedactions AS unused_actions,\n"
-        "       f.numberofunusedservices AS unused_services, f.status AS status,\n"
+        "       f.numberofunusedservices AS unused_services,\n"
+        "       f.unusedservices AS unused_service_names,\n"
+        "       f.unusedactionstruncated AS unused_actions_truncated,\n"
+        "       f.lastaccessed AS last_accessed, f.status AS status,\n"
         "       collect(DISTINCT u.username) AS permissionset_users,\n"
         "       collect(DISTINCT g.groupname) AS permissionset_groups,\n"
         "       collect(DISTINCT du.username) AS direct_role_users,\n"

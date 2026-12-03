@@ -107,12 +107,8 @@ Parameters:
   NotebookInstanceType:
     Type: String
     Description: SageMaker Notebook instance type
-    Default: ml.t2.large
+    Default: ml.t3.large
     AllowedValues:
-      - ml.t2.medium
-      - ml.t2.large
-      - ml.t2.xlarge
-      - ml.t2.2xlarge
       - ml.t3.medium
       - ml.t3.large
       - ml.t3.xlarge
@@ -310,15 +306,19 @@ Parameters:
     Default: 0.5
     MinValue: 0.01
     Description: >-
-      Strict global GetFindingV2 rate limit for queued unused IAM-role
-      findings. The SQS worker always has one concurrent execution.
+      Strict global GetFindingV2 rate limit for queued unused-access role
+      findings (UnusedIAMRole and UnusedPermission); each page of a paginated
+      finding is one call. The SQS worker always has one concurrent execution.
 
   UnusedRoleWorkerBatchSize:
     Type: Number
-    Default: 10
+    Default: 4
     MinValue: 1
     MaxValue: 10
-    Description: Maximum SQS messages delivered per unused-role worker invocation
+    Description: >-
+      Maximum SQS messages delivered per unused-role worker invocation. Batch
+      size times pages per finding must fit the 120-second worker timeout
+      (about 40 GetFindingV2 calls at 0.5 RPS).
 
   UnusedRoleQueueVisibilityTimeoutSeconds:
     Type: Number
@@ -577,6 +577,7 @@ Resources:
         ListUserAccountAssignmentsS3Key: !Ref ListUserAccountAssignmentsS3Key
         ListGroupAccountAssignmentsS3Key: !Ref ListGroupAccountAssignmentsS3Key
         GetIAMRolesS3Key: !Ref GetIAMRolesS3Key
+        GetTrustPoliciesS3Key: !Ref GetTrustPoliciesS3Key
         ListAccountAccessAssignmentsS3Key: !Ref ListAccountAccessAssignmentsS3Key
         S3ExportS3Key: !Ref S3ExportS3Key
         AccessAnalyzerPollerS3Key: !Ref AccessAnalyzerPollerS3Key
@@ -591,9 +592,12 @@ Resources:
         ListUserAccountAssignmentsLambdaArn: !GetAtt LambdaStack.Outputs.ListUserAccountAssignmentsLambdaArn
         ListGroupAccountAssignmentsLambdaArn: !GetAtt LambdaStack.Outputs.ListGroupAccountAssignmentsLambdaArn
         GetIAMRolesLambdaArn: !GetAtt LambdaStack.Outputs.GetIAMRolesLambdaArn
+        GetTrustPoliciesLambdaArn: !GetAtt LambdaStack.Outputs.GetTrustPoliciesLambdaArn
         ListAccountAccessAssignmentsLambdaArn: !GetAtt LambdaStack.Outputs.ListAccountAccessAssignmentsLambdaArn
         S3ExportLambdaArn: !GetAtt LambdaStack.Outputs.S3ExportLambdaArn
         AccessAnalyzerPollerLambdaArn: !GetAtt LambdaStack.Outputs.AccessAnalyzerPollerLambdaArn
+        AccessAnalyzerUnusedDispatcherLambdaArn: !GetAtt LambdaStack.Outputs.AccessAnalyzerUnusedDispatcherLambdaArn
+        AccessAnalyzerUnusedWorkerLambdaArn: !GetAtt LambdaStack.Outputs.AccessAnalyzerUnusedWorkerLambdaArn
         UpdateFunctionCodeLambdaArn: !GetAtt LambdaStack.Outputs.UpdateFunctionCodeLambdaArn
       Tags:
         - Key: aria

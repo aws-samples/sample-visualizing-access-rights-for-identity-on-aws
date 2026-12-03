@@ -5,6 +5,7 @@
 Jump to a section:
 
 - [Core deployment](#core-deployment-issues)
+  - [Access Analyzer managed policies fail to create](#access-analyzer-managed-policies-fail-to-create)
   - [Resource name length limits](#resource-name-length-limits)
   - [CloudFormation export conflicts](#cloudformation-export-conflicts)
   - [EventBridge rule creation failures](#eventbridge-rule-creation-failures)
@@ -18,6 +19,63 @@ Jump to a section:
 - [Getting help](#getting-help)
 
 ## Core deployment issues
+
+### The script stops before deploying: config file errors
+
+`deploy-nested-stacks.sh` needs a config file and stops at once if it can't use it:
+
+| Message | Cause and fix |
+| --- | --- |
+| `No config file given` | You ran it without `-c` / `--config-file`. Run `./deploy-nested-stacks.sh -c config.yaml`. If you don't have a config file yet, copy `sample-config.yaml` to `config.yaml` and edit it |
+| `-c / --config-file needs a path` | `-c` was the last argument, with no file after it |
+| `Config file not found or not readable` | The path is wrong, or relative to a different directory. Run the script from the repository root, or give the full path |
+| `Invalid YAML in config file ...` | The file isn't valid YAML; the message gives the line and column (often an indentation mistake). Or, with `--create-python-env false`, PyYAML isn't installed for the `python3` on your `PATH`: install it in a virtual environment, or drop `--create-python-env false` so the script sets up its own ([The Python environment](deployment.md#the-python-environment)) |
+| `Could not read config file ...: the YAML reader (python3) failed` | `python3` doesn't run, or the reader crashed, for example because a section such as `mcpServer` isn't a mapping. Look at the Python error printed just above, and compare the file with `sample-config.yaml` |
+| `Could not create the Python environment` / `Could not install PyYAML` | Creating `~/.venvs/aria` or installing PyYAML failed; the `python3` or `pip` error is printed just above. Installing needs access to PyPI (check any proxy settings). Or pass `--create-python-env false` and use a `python3` that already has PyYAML |
+| `~/.venvs/aria exists but isn't a Python virtual environment` | Something else is in that directory, and the script won't touch it. Move it, or pass `--create-python-env false` |
+| `python3 is needed to create the Python environment` | There's no `python3` on your `PATH`. Install Python 3.10 or newer (for example `brew install python`) |
+| `has no settings this script recognises` | The file is empty, or none of its keys are ones the script reads (check the spelling and nesting against `sample-config.yaml`) |
+
+### Access Analyzer managed policies fail to create
+
+**Error:**
+
+```
+Embedded stack ... LambdaStack ... was not successfully created: The following
+resource(s) failed to create: [AccessAnalyzerPollerManagedPolicy,
+AccessAnalyzerUnusedDispatcherManagedPolicy,
+AccessAnalyzerUnusedWorkerManagedPolicy].
+```
+
+The resource-level reason is the IAM error `Resource must be in ARN format or
+"*"` (note the blank value before `must be`).
+
+**Why:** these three IAM managed policies scope their `access-analyzer`
+statements to your analyzer ARNs. Those ARNs
+(`internalAccessAnalyzerArn`, `externalAccessAnalyzerArn`,
+`unusedAccessAnalyzerArn`) have no defaults and are read **only** from the
+deployment config file. `deploy-nested-stacks.sh` now stops if you don't pass
+`-c` (`--config-file`), and it checks `unusedAccessAnalyzerArn`. But if your
+config file leaves `internalAccessAnalyzerArn` or `externalAccessAnalyzerArn`
+empty, those ARNs reach CloudFormation empty, producing policy statements with
+a blank `Resource` that IAM rejects.
+
+**Fix:** set all three ARNs in your config file and re-run the deployment:
+
+```bash
+./deploy-nested-stacks.sh -c config.yaml --scheduling-preset daily-collection-and-export
+```
+
+The failed `LambdaStack` is left in a rolled-back state, so delete the parent
+stack before retrying:
+
+```bash
+aws cloudformation delete-stack --stack-name aria-gv-setup
+aws cloudformation wait stack-delete-complete --stack-name aria-gv-setup
+./deploy-nested-stacks.sh -c config.yaml --scheduling-preset daily-collection-and-export
+```
+
+See [The config file is required](deployment.md#the-config-file-is-required).
 
 ### Resource name length limits
 
@@ -39,7 +97,7 @@ The architecture now uses direct parameter passing instead of exports. For new
 deployments:
 
 ```bash
-./deploy-nested-stacks.sh --deploy-neptune true
+./deploy-nested-stacks.sh -c config.yaml --deploy-neptune true
 ```
 
 For existing deployments with conflicts, a clean redeploy is recommended:
@@ -47,7 +105,7 @@ For existing deployments with conflicts, a clean redeploy is recommended:
 ```bash
 aws cloudformation delete-stack --stack-name aria-gv-setup
 aws cloudformation wait stack-delete-complete --stack-name aria-gv-setup
-./deploy-nested-stacks.sh --deploy-neptune true
+./deploy-nested-stacks.sh -c config.yaml --deploy-neptune true
 ```
 
 ### EventBridge rule creation failures
@@ -101,7 +159,7 @@ aws cloudformation deploy \
     McpContainerImageUri="$IMAGE_URI" \
     McpRuntimeSubnet1AzId=use1-az1 \
     McpRuntimeSubnet2AzId=use1-az2 \
-  --capabilities CAPABILITY_IAM
+  --capabilities CAPABILITY_NAMED_IAM
 ```
 
 (The defaults `use1-az1`/`use1-az2` already work for the standard us-east-1
@@ -151,7 +209,7 @@ If you deployed an earlier version, redeploy to add them (no image rebuild
 needed):
 
 ```bash
-./deploy-nested-stacks.sh --deploy-neptune true \
+./deploy-nested-stacks.sh -c config.yaml --deploy-neptune true \
   --deploy-mcp-server true --mcp-container-image-uri <existing IMAGE_URI>
 ```
 

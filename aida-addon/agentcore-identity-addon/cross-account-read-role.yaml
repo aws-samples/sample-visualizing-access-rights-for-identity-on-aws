@@ -1,0 +1,147 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Read-only role for the ARIA-gv AgentCore identity add-on collector (the escalation detector reads the other
+  accounts from the collector's inventory, not through this role). Deploy it to
+  every account of the organization except the ARIA-gv account, with a CloudFormation StackSet (and as a stack in
+  the management account, which a service-managed StackSet skips). With AccountScope organization the add-on
+  reads every ACTIVE account of ARIA-gv's account table through the role of this name (MemberRoleName). The
+  role can only read; it cannot change anything.
+
+Parameters:
+  TrustedAccountId:
+    Type: String
+    AllowedPattern: '^[0-9]{12}$'
+    ConstraintDescription: Must be a 12-digit AWS account id.
+    Description: >-
+      Account id where the add-on collector runs (the ARIA-gv account). Only roles of this account under the
+      IAM path /aria-agentcore/ (the add-on's CollectorRole, and the detector's DetectorRole, which has no
+      permission to use it) can assume the role.
+  RoleName:
+    Type: String
+    Default: AriaAgentGraphReadOnly
+    Description: >-
+      Name of the role to create. Use the same name in every account, and give it to the add-on as
+      MemberRoleName (collector.memberRoleName in config.yaml).
+
+Resources:
+  ReadRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W11
+            reason: >-
+              Only the List actions that have no resource type (statement ListWithoutResourceType) use "*"; every
+              other statement names this account's resources.
+          - id: W76
+            reason: >-
+              One read-only inventory policy across AgentCore, IAM, S3, Lambda and Access Analyzer, each statement
+              scoped and commented; splitting it would not narrow any grant.
+          - id: W28
+            reason: >-
+              Fixed name by design (parameter RoleName): the add-on assumes the role of this name in every account
+              of the organization (its MemberRoleName).
+    Properties:
+      RoleName: !Ref RoleName
+      Description: Read-only access for the ARIA-gv AgentCore identity add-on collector.
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # The account principal plus a path condition rather than the role ARN, so a replaced collector role
+          # (a new role with the same path) keeps working without changing anything here.
+          - Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${TrustedAccountId}:root"
+            Action: sts:AssumeRole
+            Condition:
+              ArnLike:
+                "aws:PrincipalArn": !Sub "arn:${AWS::Partition}:iam::${TrustedAccountId}:role/aria-agentcore/*"
+      Policies:
+        - PolicyName: AgentGraphRead
+          PolicyDocument:
+            Version: "2012-10-17"
+            # Region "*" in the ARNs below: IAM roles are global, so this stack doesn't have to be in the
+            # region the collector reads.
+            Statement:
+              # These List actions have no resource type (Service Authorization Reference), so they need "*".
+              - Sid: ListWithoutResourceType
+                Effect: Allow
+                Action:
+                  - bedrock-agentcore:ListAgentRuntimes
+                  - bedrock-agentcore:ListGateways
+                  - bedrock-agentcore:ListPolicyEngines
+                  - agent-registry:ListRegistries
+                  - s3:ListAllMyBuckets
+                  - access-analyzer:ListAnalyzers
+                Resource: "*"
+              - Sid: AgentCoreRead
+                Effect: Allow
+                Action:
+                  - bedrock-agentcore:GetAgentRuntime
+                  - bedrock-agentcore:GetGateway
+                  - bedrock-agentcore:ListGatewayTargets
+                  - bedrock-agentcore:GetGatewayTarget
+                  - bedrock-agentcore:ListPolicies
+                  - bedrock-agentcore:GetPolicy
+                  - bedrock-agentcore:GetWorkloadIdentity
+                  - bedrock-agentcore:ListTagsForResource
+                  - bedrock-agentcore:ListOauth2CredentialProviders
+                  - bedrock-agentcore:ListApiKeyCredentialProviders
+                  # client id of CustomOauth2 / CognitoOauth2 providers (matched to a JWT gateway's allowedClients);
+                  # the response only names the secret's ARN, and no secretsmanager action is granted
+                  - bedrock-agentcore:GetOauth2CredentialProvider
+                # every runtime, gateway, policy engine, identity and credential provider: the inventory reads them all
+                Resource: !Sub "arn:${AWS::Partition}:bedrock-agentcore:*:${AWS::AccountId}:*"
+              # Agent Registry records (the registry can be in any account the collector reads).
+              - Sid: AgentRegistryRead
+                Effect: Allow
+                Action: agent-registry:ListRegistryRecords
+                Resource: !Sub "arn:${AWS::Partition}:agent-registry:*:${AWS::AccountId}:registry/*"
+              # Inventory the account's S3 buckets: tags (data-classification) and bucket policy (read-only; a failure
+              # doesn't stop the run). No object access: the collector never reads or lists objects.
+              - Sid: S3InventoryRead
+                Effect: Allow
+                Action:
+                  - s3:GetBucketTagging
+                  - s3:GetBucketPolicy
+                # Bucket ARNs carry no account id, so the account is checked with s3:ResourceAccount instead.
+                Resource: !Sub "arn:${AWS::Partition}:s3:::*"
+                Condition:
+                  StringEquals: { "s3:ResourceAccount": !Ref AWS::AccountId }
+              # Execution role of each gateway-target Lambda. Any function in the account can be a target, so this
+              # covers all of them. The response also includes the function's environment, which the collector discards.
+              - Sid: LambdaRead
+                Effect: Allow
+                Action: lambda:GetFunctionConfiguration
+                Resource: !Sub "arn:${AWS::Partition}:lambda:*:${AWS::AccountId}:function:*"
+              # Policies of every role (any role can be an agent's or a target's execution role) and of the
+              # customer and AWS managed policies attached to them.
+              - Sid: IamRead
+                Effect: Allow
+                Action:
+                  - iam:GetRole
+                  - iam:ListRolePolicies
+                  - iam:GetRolePolicy
+                  - iam:ListAttachedRolePolicies
+                  - iam:GetPolicy
+                  - iam:GetPolicyVersion
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*"
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/*"
+                  - !Sub "arn:${AWS::Partition}:iam::aws:policy/*"
+              # Unused-access findings of this account's analyzers (ListFindingsV2 / GetFindingV2 are
+              # authorized as ListFindings / GetFinding).
+              - Sid: AccessAnalyzerRead
+                Effect: Allow
+                Action:
+                  - access-analyzer:ListFindings
+                  - access-analyzer:GetFinding
+                Resource: !Sub "arn:${AWS::Partition}:access-analyzer:*:${AWS::AccountId}:analyzer/*"
+      Tags:
+        - { Key: aria, Value: agentcore-addon }
+
+Outputs:
+  RoleArn:
+    Description: The read-only role; the add-on finds it by its name (MemberRoleName).
+    Value: !GetAtt ReadRole.Arn

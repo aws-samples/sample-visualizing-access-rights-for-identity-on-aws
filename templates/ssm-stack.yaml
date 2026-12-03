@@ -35,6 +35,9 @@ Parameters:
   GetIAMRolesS3Key:
     Type: String
     Description: S3 key for GetIAMRoles Lambda function
+  GetTrustPoliciesS3Key:
+    Type: String
+    Description: S3 key for GetTrustPolicies Lambda function
   S3ExportS3Key:
     Type: String
     Description: S3 key for S3Export Lambda function
@@ -79,12 +82,21 @@ Parameters:
   GetIAMRolesLambdaArn:
     Type: String
     Description: ARN of GetIAMRoles Lambda function
+  GetTrustPoliciesLambdaArn:
+    Type: String
+    Description: ARN of GetTrustPolicies Lambda function
   S3ExportLambdaArn:
     Type: String
     Description: ARN of S3Export Lambda function
   AccessAnalyzerPollerLambdaArn:
     Type: String
     Description: ARN of AccessAnalyzerPoller Lambda function
+  AccessAnalyzerUnusedDispatcherLambdaArn:
+    Type: String
+    Description: ARN of the unused-access dispatcher Lambda function (built from the AccessAnalyzerPoller zip)
+  AccessAnalyzerUnusedWorkerLambdaArn:
+    Type: String
+    Description: ARN of the unused-access worker Lambda function (built from the AccessAnalyzerPoller zip)
   UpdateFunctionCodeLambdaArn:
     Type: String
     Description: ARN of UpdateFunctionCode Lambda function
@@ -263,6 +275,23 @@ Resources:
       Tags:
         aria: ssm
 
+  GetTrustPoliciesLambdaArnSSMParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name:
+        !Join [
+          "",
+          [
+            "/aria/lambda/",
+            !Select [0, !Split [".", !Ref GetTrustPoliciesS3Key]],
+          ],
+        ]
+      Type: String
+      Value: !Ref GetTrustPoliciesLambdaArn
+      Description: !Sub "ARN for Lambda function ${GetTrustPoliciesS3Key}"
+      Tags:
+        aria: ssm
+
   S3ExportLambdaArnSSMParameter:
     Type: AWS::SSM::Parameter
     Properties:
@@ -289,8 +318,15 @@ Resources:
           ],
         ]
       Type: String
-      Value: !Ref AccessAnalyzerPollerLambdaArn
-      Description: !Sub "ARN for Lambda function ${AccessAnalyzerPollerS3Key}"
+      # Three functions run code from this zip, so the value lists every one of
+      # them (comma-separated) and UpdateFunctionCode updates each. Add any new
+      # function built from this zip here, or it keeps its creation-time code.
+      Value: !Join
+        - ","
+        - - !Ref AccessAnalyzerPollerLambdaArn
+          - !Ref AccessAnalyzerUnusedDispatcherLambdaArn
+          - !Ref AccessAnalyzerUnusedWorkerLambdaArn
+      Description: !Sub "Comma-separated ARNs of the Lambda functions built from ${AccessAnalyzerPollerS3Key}"
       Tags:
         aria: ssm
 
@@ -345,11 +381,14 @@ Outputs:
   GetIAMRolesSSMParameterName:
     Description: Name of SSM parameter for GetIAMRoles Lambda ARN
     Value: !Ref GetIAMRolesLambdaArnSSMParameter
+  GetTrustPoliciesSSMParameterName:
+    Description: Name of SSM parameter for GetTrustPolicies Lambda ARN
+    Value: !Ref GetTrustPoliciesLambdaArnSSMParameter
   S3ExportSSMParameterName:
     Description: Name of SSM parameter for S3Export Lambda ARN
     Value: !Ref S3ExportLambdaArnSSMParameter
   AccessAnalyzerPollerSSMParameterName:
-    Description: Name of SSM parameter for AccessAnalyzerPoller Lambda ARN
+    Description: Name of SSM parameter for the comma-separated ARNs of the AccessAnalyzerPoller, unused-access dispatcher and unused-access worker Lambda functions
     Value: !Ref AccessAnalyzerPollerLambdaArnSSMParameter
   UpdateFunctionCodeSSMParameterName:
     Description: Name of SSM parameter for UpdateFunctionCode Lambda ARN

@@ -415,6 +415,18 @@ Resources:
   # ---------------------------------------------------------------------------
   McpRuntime:
     Type: AWS::BedrockAgentCore::Runtime
+    # The runtime runs in VPC mode on private subnets with no NAT/IGW, so its
+    # only path to pull the container image from ECR and emit logs is through
+    # these endpoints. Without this DependsOn, CloudFormation would create the
+    # runtime in parallel with the endpoints; if the image pull starts before
+    # the ECR endpoints are live it fails, leaving the runtime stuck in CREATING
+    # (undeletable, orphaning the agentic_ai ENIs that then block subnet/SG
+    # teardown). Order the endpoints ahead of the runtime to avoid that race.
+    DependsOn:
+      - EcrApiEndpoint
+      - EcrDkrEndpoint
+      - LogsEndpoint
+      - S3GatewayEndpoint
     Properties:
       AgentRuntimeName: !Ref AgentRuntimeName
       Description: "ARIA-gv identity access graph MCP server"

@@ -1,0 +1,135 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  AgentCore-aware ARIA-gv MCP server as a SECOND AgentCore runtime next to the one ARIA-gv deployed.
+  It reuses ARIA's network (subnets, security group, VPC endpoints) and Cognito app client, so nothing in
+  the ARIA-gv stacks changes and existing MCP clients keep using the original runtime. Use this instead of
+  ARIA's templates/agentcore-mcp.yaml when ARIA's stack is already in the same VPC: that template creates
+  VPC interface endpoints with private DNS, and a VPC allows only one per service.
+
+Parameters:
+  ContainerImageUri:
+    Type: String
+    Description: ARM64 image from build-and-push.sh (full ECR URI including tag).
+  RepositoryName:
+    Type: String
+    Default: agentcore-aria-gv-mcp
+    AllowedPattern: "^(?:[a-z0-9]+(?:[._-][a-z0-9]+)*/)*[a-z0-9]+(?:[._-][a-z0-9]+)*$"
+    Description: ECR repository of ContainerImageUri in this account and region (build-and-push.sh -n; its default is agentcore-aria-gv-mcp). The runtime role may pull from this repository only.
+  AgentRuntimeName:
+    Type: String
+    Default: agentcore_aria_gv_mcp
+    AllowedPattern: "^[a-zA-Z][a-zA-Z0-9_]{0,47}$"
+    Description: Name of the new runtime (must differ from ARIA's, normally aria_gv_mcp).
+  NeptuneGraphId:
+    Type: String
+    Description: Neptune Analytics graph id (g-...).
+  NeptuneGraphArn:
+    Type: String
+    Description: Neptune Analytics graph ARN (scopes the read-only query permission).
+  RuntimeSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: The subnets ARIA's MCP runtime uses (aws bedrock-agentcore-control get-agent-runtime on aria_gv_mcp, networkConfiguration).
+  RuntimeSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: The security group ARIA's MCP runtime uses (already allowed to reach the graph endpoint).
+  UserPoolId:
+    Type: String
+    Description: ARIA's MCP Cognito user pool id (McpCognitoUserPoolId output).
+  AllowedClientId:
+    Type: String
+    Description: ARIA's MCP Cognito app client id (McpCognitoClientId output); its tokens are accepted by the new runtime too.
+
+Resources:
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W11
+            reason: "Resource '*' only on actions with no resource-level permissions (ecr:GetAuthorizationToken, the X-Ray writes, cloudwatch:PutMetricData limited to the bedrock-agentcore namespace); every other statement names its resource."
+          - id: W76
+            reason: "The AgentCore runtime baseline: six short statements, one per service, each scoped as far as the service allows; splitting it would not reduce the access."
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: bedrock-agentcore.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+              ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*" }
+      Policies:
+        - PolicyName: NeptuneGraphReadOnly
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ExecuteReadOnlyQueries
+                Effect: Allow
+                Action: neptune-graph:ReadDataViaQuery
+                Resource: !Ref NeptuneGraphArn
+        - PolicyName: AgentCoreRuntimeBaseline
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: EcrPull
+                Effect: Allow
+                Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
+                Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${RepositoryName}"
+              - Sid: EcrAuth
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"  # GetAuthorizationToken supports no resource-level permissions
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams, logs:DescribeLogGroups]
+                # The runtime's log groups are /aws/bedrock-agentcore/runtimes/<runtime id>-<endpoint>, runtime id <AgentRuntimeName>-<suffix>.
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/${AgentRuntimeName}-*"
+              - Sid: Observability
+                Effect: Allow
+                Action: [xray:PutTraceSegments, xray:PutTelemetryRecords, xray:GetSamplingRules, xray:GetSamplingTargets]
+                Resource: "*"  # these X-Ray actions support no resource-level permissions
+              - Sid: Metrics
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"  # PutMetricData supports no resource-level permissions; the namespace condition scopes it
+                Condition:
+                  StringEquals: { "cloudwatch:namespace": bedrock-agentcore }
+              - Sid: WorkloadIdentity
+                Effect: Allow
+                Action: [bedrock-agentcore:GetWorkloadAccessToken, bedrock-agentcore:GetWorkloadAccessTokenForJWT, bedrock-agentcore:GetWorkloadAccessTokenForUserId]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default"
+                  # The runtime's own workload identity is named after its runtime id, <AgentRuntimeName>-<suffix>.
+                  - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/${AgentRuntimeName}-*"
+      Tags:
+        - { Key: aria, Value: agentcore-execution-role }
+
+  McpRuntime:
+    Type: AWS::BedrockAgentCore::Runtime
+    Properties:
+      AgentRuntimeName: !Ref AgentRuntimeName
+      Description: AgentCore-aware ARIA-gv MCP server (superset of the base server)
+      AgentRuntimeArtifact:
+        ContainerConfiguration:
+          ContainerUri: !Ref ContainerImageUri
+      RoleArn: !GetAtt ExecutionRole.Arn
+      ProtocolConfiguration: MCP
+      NetworkConfiguration:
+        NetworkMode: VPC
+        NetworkModeConfig:
+          Subnets: !Ref RuntimeSubnetIds
+          SecurityGroups: [!Ref RuntimeSecurityGroupId]
+      AuthorizerConfiguration:
+        CustomJWTAuthorizer:
+          DiscoveryUrl: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPoolId}/.well-known/openid-configuration"
+          AllowedClients: [!Ref AllowedClientId]
+      EnvironmentVariables:
+        ARIA_GRAPH_ID: !Ref NeptuneGraphId
+      Tags:
+        aria: agentcore-runtime
+
+Outputs:
+  McpRuntimeArn:
+    Description: Use as ARIA_RUNTIME_ARN in the MCP client config; the Cognito token endpoint, client id and user pool stay ARIA's.
+    Value: !GetAtt McpRuntime.AgentRuntimeArn

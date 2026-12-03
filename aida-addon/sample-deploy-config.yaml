@@ -1,0 +1,79 @@
+# Deployment configuration for aida-addon/deploy.sh (the parent stack: collector, inventory tables, detector)
+#
+#   cp sample-deploy-config.yaml deploy-config.yaml   # then edit it (git ignores it because it holds account ids)
+#   ./deploy.sh                                       # reads ./deploy-config.yaml when it exists
+#   ./deploy.sh --config-file other.yaml              # or a file of your choice
+#   ./deploy.sh --dry-run                             # print the plan, write nothing
+#
+# (The parent stack's CloudFormation template is aida-addon/aida-stack.yaml.)
+#
+# Every setting is optional and commented out here. A setting you leave out gets the default shown. Unlike
+# aida-addon/agentcore-identity-addon/deploy.sh, this script doesn't read settings back from the deployed stack, so keep
+# the settings you deployed with in this file (for example detector.deploy: true), or a re-run will revert them.
+#
+# Precedence: command-line flags (--dry-run, --invoke, --debug, --debug-log-file) > --set section.key=value >
+# this file > the defaults. deploy/fleet.sh passes its computed settings (namePrefix, ...) with --set, on top
+# of this file.
+#
+# The file is read by aida-addon/agentcore-identity-addon/deploy_config.py with the Python standard library (no PyYAML).
+# It supports plain YAML: sections, `key: value`, quoted or plain strings, true/false, numbers, lists and
+# comments. Unknown keys are reported as errors, so a typo is never silently ignored.
+
+deployment:
+  # dryRun: false          # true: print the plan without making any AWS changes
+  # invoke: false          # true: start the collector (AidaStateMachine) once after the deploy and wait for it
+  # debug: false           # true: show the AWS CLI output that is hidden by default
+  # debugLogFile: ""       # also append the debug output to this file (implies debug: true)
+
+aws:
+  # profile: ""            # AWS profile to use; empty = the current credentials (AWS_PROFILE, ...)
+  # region: ""             # region where ARIA-gv runs; empty = AWS_REGION, AWS_DEFAULT_REGION, then the profile's
+
+stack:
+  # name: aria-agentcore   # the parent stack
+  # sourceBucket: ""       # bucket for the code zips and templates; default aria-agentcore-addon-src-<account-id>-<region>
+
+aria:
+  # exportStateMachineName: AriaExportGraphStateMachine   # only if your ARIA uses another name
+  # triggerExport: true    # false: refresh the CSVs and tables without reloading the graph
+
+collector:
+  # schedule: "rate(6 hours)"   # "" = no schedule (run with invoke: true or by hand)
+  # Which AgentCore runtimes and gateways to track. Empty = every runtime and gateway in the account.
+  # namePrefix: ""
+  # tagKey: ""             # e.g. aria:track: only resources carrying this tag
+  # tagValue: ""           # with tagKey: only this exact value
+  # Which accounts the collector and the detector read (aida-addon/agentcore-identity-addon/README.md, "Organization scope").
+  # accountScope: organization         # organization: every ACTIVE account of ARIA-gv's account table;
+  #                                    # account: only the ARIA-gv account
+  # memberRoleName: AriaAgentGraphReadOnly   # the read-only role in every other account
+  # accountsTable: AriaIdCAccounts     # ARIA-gv's account table; its names are added to agents in other accounts
+
+detector:
+  # deploy: false          # true: also deploy the escalation detector
+  # alertEmail: ""         # e-mail for detector alerts (confirm the subscription e-mails)
+  # chatTopicArn: ""       # the TopicArn output of deploy/slack.yaml, for Slack alerts
+  # policyFile: ""         # detector limits to package; default aida-addon/agentcore-identity-detector/policy.json
+  #                        # (keep an account-specific copy outside git: policy.local.json is ignored)
+  # stateWriterArns: []    # principals besides the detector that may write its state bucket (role ARNs with
+  #                        # their path). Default: the caller of deploy.sh, so it can upload policyFile
+
+# Any other parameter of the parent template (aida-addon/aida-stack.yaml, Parameters section), by its name. The ones
+# above are set from their own settings and can't be given here.
+parameters:
+  # InventoryTablePrefix: AriaAgentCore
+  # RegistryIntegration: "true"
+  # DisplayStripPrefix: AgentIdGraph
+  # DisplayAccountSuffix: non-home
+  # BucketInventory: "true"
+  # BucketScope: classified
+  # DatasetBuckets: research=research-data-111111111111
+  # CollectorLogRetentionDays: 14
+  # CollectorTimeoutSeconds: 300
+  # CollectorMemoryMb: 256
+  # DetectorScheduleExpression: "rate(15 minutes)"
+  # DetectorPolicyObjectKey: detector/policy.json
+  # DetectorLogRetentionDays: 30
+  # DetectorTimeoutSeconds: 120
+  # DetectorMemoryMb: 512
+  # AriaExportBucketParameter: aria-export-bucket
