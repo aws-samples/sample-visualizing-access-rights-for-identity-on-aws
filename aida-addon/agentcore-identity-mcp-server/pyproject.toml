@@ -14,7 +14,7 @@ dependencies = [
 ]
 [project.optional-dependencies]
 test = [
-    "pytest==8.4.2",
+    "pytest==9.0.3",
 ]
 [project.scripts]
 agentcore-aria-gv-mcp-http = "agentcore_aria_mcp_server.server:main_http"
